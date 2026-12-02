@@ -1,1 +1,452 @@
-# tracker-bit-gin-api
+# TrackerBit Gin API
+
+<!-- markdownlint-disable MD033 -->
+
+<div align="center">
+  <img src=".github/satellite-logo.png" alt="Satellite Logo" width="130">
+  <h1><b>TrackerBit Gin API</b></h1>
+  <p>Gin API to monitor the availability of websites, domains, subdomains and APIs.</p>
+  <p>
+    <img src="https://img.shields.io/github/last-commit/id0ubl3g/tracker-bit-gin-api?style=flat&logo=git&logoColor=white&color=0080ff" alt="Last Commit">
+    <img src="https://img.shields.io/github/languages/top/id0ubl3g/tracker-bit-gin-api?style=flat&color=0080ff" alt="Top Language">
+    <img src="https://img.shields.io/github/languages/count/id0ubl3g/tracker-bit-gin-api?style=flat&color=0080ff" alt="Languages Count">
+  </p>
+</div>
+
+<!-- markdownlint-enable MD033 -->
+
+## Table of Contents
+
+- [Overview](#overview)
+- [Features](#features)
+- [Project Structure](#project-structure)
+- [Prerequisites](#prerequisites)
+- [Manual Installation (Ubuntu/Debian)](#manual-installation-ubuntudebian)
+- [Environment Configuration](#environment-configuration)
+- [Running the Application](#running-the-application)
+- [API Documentation](#api-documentation)
+  - [Endpoints](#endpoints)
+  - [Response Format](#response-format)
+  - [Core Endpoints](#core-endpoints)
+    - [Create Monitor Endpoint](#create-monitor-endpoint)
+    - [Get Monitor Endpoint](#get-monitor-endpoint)
+    - [Delete Monitor Endpoint](#delete-monitor-endpoint)
+    - [Check History Endpoint](#check-history-endpoint)
+    - [Incidents Endpoint](#incidents-endpoint)
+  - [Example Use Case](#example-use-case)
+    - [From Registration to Deletion](#from-registration-to-deletion)
+- [Monitor Status](#monitor-status)
+- [Incidents](#incidents)
+- [Roadmap](#roadmap)
+- [License](#license)
+
+## Overview
+
+The TrackerBit Gin API is the backend of TrackerBit, a platform to monitor the availability of websites, domains, subdomains and APIs. It is developed in Go with Gin and stores the registered monitors in MongoDB. Redis already runs alongside it and is reserved for the dispatcher, the check queues, the locks and the coordination of the workers.
+
+This is the first stage of the project: the monitors can be registered, listed, read and deleted, each monitor is checked when it is registered and then periodically by a scheduler inside the API (every minute by default). Every check updates the monitor status and is stored in the check history. The dispatcher and the workers coordinated through Redis come in a later stage.
+
+## Features
+
+- REST API with Gin and standardized JSON responses for success and errors
+- Monitors stored in the `monitors` collection of MongoDB with the official Go driver
+- Collection and indexes created automatically on startup
+- Availability check when a monitor is registered and periodically after that (`CHECK_INTERVAL`, one minute by default, up to 10 monitors checked at the same time), with response time, HTTP status code and the reason of the failure
+- Websites can be registered without `http://` or `https://`: HTTPS is tried first and HTTP is used when the site has no SSL, keeping it monitored with a warning
+- Every check stored in the `checks` collection for 6 months, with a history endpoint by period (1h to 6 months) for the dashboard charts
+- Incidents recorded in the `incidents` collection as they happen: one opens when a monitor stops being `online` and closes when it recovers, with an endpoint by period, monitor and state
+- Three monitor types: `http` for websites, `api` for endpoints and `dns` for domains and subdomains, detected automatically from the response when the type is not chosen
+- Validation per field with `422` responses that name each invalid field
+- Unique identifiers (`monitor_<ObjectID>`) and UTC timestamps
+- Health check that reports the MongoDB connection
+- CORS configured through environment variables
+- Graceful shutdown on `SIGINT` and `SIGTERM`
+- API, MongoDB and Redis in Docker Compose with persistent volumes, health checks and automatic restart
+
+## Project Structure
+
+```plaintext
+└── tracker-bit-gin-api/
+  ├── .github/
+  │   └── satellite-logo.png
+  ├── config/
+  │   ├── config.go
+  │   └── mongo.go
+  ├── handlers/
+  │   ├── check_handler.go
+  │   ├── health_handler.go
+  │   ├── incident_handler.go
+  │   ├── monitor_handler.go
+  │   └── response.go
+  ├── models/
+  │   ├── check.go
+  │   ├── incident.go
+  │   └── monitor.go
+  ├── routes/
+  │   └── routes.go
+  ├── services/
+  │   ├── check_service.go
+  │   ├── checker.go
+  │   ├── incident_service.go
+  │   ├── monitor_service.go
+  │   ├── scheduler.go
+  │   └── schema.go
+  ├── .dockerignore
+  ├── .env.example
+  ├── .gitignore
+  ├── docker-compose.yml
+  ├── Dockerfile
+  ├── go.mod
+  ├── go.sum
+  ├── LICENSE
+  ├── main.go
+  ├── makefile
+  └── README.md
+```
+
+The dashboard is developed in React, TypeScript and Vite in the `frontend/` folder, which is kept out of this repository by `.gitignore`.
+
+## Prerequisites
+
+To run the TrackerBit Gin API, use Ubuntu 22.04, 24.04 or 26.04 (or a similar Debian-based system). The environment must include Docker and Docker Compose for the API, MongoDB and Redis containers, and `make` and `lsof` for the project commands. Go 1.26 or higher is only needed to run the API outside Docker with `make api`. Node.js 20 or higher is only needed to run the frontend.
+
+## Manual Installation (Ubuntu/Debian)
+
+Update system & install base dependencies
+
+```sh
+sudo apt update && sudo apt upgrade -y
+sudo apt install -y git make lsof curl
+```
+
+### Install Go
+
+Only needed for `make api`. Install Go from the official release, since the version in the Ubuntu repositories may be older than 1.26:
+
+```sh
+curl -fsSL -o /tmp/go.tar.gz "https://go.dev/dl/$(curl -fsSL 'https://go.dev/VERSION?m=text' | head -1).linux-amd64.tar.gz"
+sudo rm -rf /usr/local/go && sudo tar -C /usr/local -xzf /tmp/go.tar.gz
+echo 'export PATH=$PATH:/usr/local/go/bin' >> ~/.profile && source ~/.profile
+go version
+```
+
+For other systems, follow the official guide: [https://go.dev/doc/install](https://go.dev/doc/install)
+
+### Install Docker
+
+Install Docker and Docker Compose from the Ubuntu repositories:
+
+```sh
+sudo apt install -y docker.io docker-compose-v2
+sudo systemctl enable --now docker
+sudo usermod -aG docker $USER
+```
+
+Log out and log back in so Docker can be used without `sudo`. For other systems, follow the official guide: [https://docs.docker.com/engine/install/](https://docs.docker.com/engine/install/)
+
+## Environment Configuration
+
+Configure environment variables
+
+```sh
+cp .env.example .env
+```
+
+`make run` creates the `.env` from `.env.example` when it does not exist. Configure the environment variables in `.env`:
+
+| Variable | Description |
+| -------- | ----------- |
+| `APP_PORT` | Port of the API, `8080` by default |
+| `GIN_MODE` | Gin mode, `debug` or `release` |
+| `CORS_ALLOWED_ORIGINS` | Comma-separated origins allowed to call the API, `http://localhost:5173` by default |
+| `CHECK_INTERVAL` | Interval between the periodic checks as a Go duration (`30s`, `1m`, `5m`), `1m` by default and at least `10s`. `off` turns the periodic checks off |
+| `MONGODB_URI` | MongoDB connection used by `make api`, `mongodb://localhost:27017` by default |
+| `MONGODB_DATABASE` | Database name, `trackerbit` by default |
+| `REDIS_URL` | Redis connection used by `make api`, reserved for the dispatcher and the queues |
+| `MONGODB_PORT` | Host port of the MongoDB container, `27017` by default |
+| `REDIS_PORT` | Host port of the Redis container, `6379` by default |
+
+When ports `27017` or `6379` are already used by another project, change `MONGODB_PORT` and `REDIS_PORT` and point `MONGODB_URI` and `REDIS_URL` to the new ports.
+
+The frontend reads the API URL from `VITE_API_URL` in `frontend/.env`, `http://localhost:8080` by default.
+
+Sensitive credentials should not be committed to the repository.
+
+## Running the Application
+
+```sh
+git clone https://github.com/id0ubl3g/tracker-bit-gin-api
+cd tracker-bit-gin-api
+make run
+```
+
+The `make run` command builds the API image and starts every service in Docker: MongoDB, Redis and the Gin API on `http://localhost:8080`. Inside Docker the API reaches MongoDB and Redis by their service names, so `MONGODB_URI` and `REDIS_URL` in `.env` are only used by `make api`. On startup the API creates the `monitors` and `checks` collections and their indexes in the `trackerbit` database when they do not exist. Containers restart automatically, and the data is kept in the `trackerbit_mongodb_data` and `trackerbit_redis_data` volumes, so restarting the containers or the API does not lose any monitor.
+
+| Command | Description |
+| ------- | ----------- |
+| `make run` | Build the API image and start the API, MongoDB and Redis containers |
+| `make stop` | Stop all containers, keeping the data in the volumes |
+| `make restart` | Rebuild and restart only the API container |
+| `make logs` | Follow the API logs |
+| `make api` | Run the API locally with `go run`, starting only MongoDB and Redis in Docker |
+| `make databases` | Start only the MongoDB and Redis containers |
+| `make build` | Build the `trackerbit-api` binary |
+| `make check` | Check the formatting with `gofmt` and run `go vet` |
+| `make mongo-shell` | Open `mongosh` on the database |
+| `make kill-server` | Kill the local process listening on `APP_PORT` |
+| `make frontend` | Install and start the frontend dev server from `frontend/` on `http://localhost:5173` |
+| `make web-build` | Build the frontend for production |
+
+To erase every monitor and start from an empty database, run `docker compose down -v`.
+
+## API Documentation
+
+### Endpoints
+
+| Method   | Endpoint             | Description                                          |
+| -------- | -------------------- | ---------------------------------------------------- |
+| `GET`    | `/api/health`        | Returns the API health status and the MongoDB connection. |
+| `GET`    | `/api/monitors`      | Lists the monitors, newest first.                    |
+| `POST`   | `/api/monitors`      | Creates a monitor.                                   |
+| `GET`    | `/api/monitors/<id>` | Returns a monitor.                                   |
+| `PATCH`  | `/api/monitors/<id>` | Edits the name, URL, type or color of a monitor.     |
+| `DELETE` | `/api/monitors/<id>` | Deletes a monitor and its checks.                    |
+| `GET`    | `/api/checks`        | Lists the checks of a period, optionally of one monitor. |
+| `GET`    | `/api/incidents`     | Lists the incidents of a period, optionally of one monitor or state. |
+
+Authentication is not implemented yet, so every endpoint is public.
+
+### Response Format
+
+Successful responses wrap the result in `data`:
+
+```json
+{
+  "data": {
+    "id": "monitor_6b10468907e709647062d2fd",
+    "name": "Cloudly Game",
+    "url": "https://cloudlygame.com.br",
+    "type": "http",
+    "status": "online",
+    "response_time": 82,
+    "has_ssl": true,
+    "status_code": 200,
+    "last_checked": "2026-12-02T12:00:00.082Z",
+    "created_at": "2026-12-02T12:00:00Z"
+  }
+}
+```
+
+Errors return a code, a message and, for validation errors, the message of each invalid field:
+
+```json
+{
+  "error": {
+    "code": "validation_error",
+    "message": "Verifique os campos informados.",
+    "details": {
+      "url": "Informe uma URL válida iniciando com http:// ou https://."
+    }
+  }
+}
+```
+
+| Status | Code | When |
+| ------ | ---- | ---- |
+| `400` | `invalid_body` | The body is not valid JSON |
+| `404` | `not_found` | The monitor does not exist |
+| `404` | `route_not_found` | The route does not exist |
+| `422` | `validation_error` | One or more fields are invalid |
+| `503` | — | `GET /api/health` when MongoDB is unreachable |
+| `504` | `timeout` | MongoDB took too long to answer |
+
+### Core Endpoints
+
+#### Create Monitor Endpoint
+
+- **URL**: `/api/monitors`
+- **Method**: `POST`
+- **Description**: Checks the target and creates the monitor with the result, see [Monitor Status](#monitor-status). The check takes up to 10 seconds, and the monitor is created even when the target is offline. Returns `201`.
+
+##### Request Body Create Monitor:
+
+- **Content-Type**: `application/json`
+- **Request Fields**:
+  - `name`: Monitor name (required).
+    - Type: `String`, up to 100 characters
+    - **Example**: `Cloudly Game`
+  - `url`: Target of the monitor (required).
+    - Type: `String`, up to 2048 characters. For `http` and `api`, a URL with `http://` or `https://`, or only the address, such as `cloudlygame.com.br` or `api.cloudlygame.com.br/health`. Without the scheme, the API tries `https://` and falls back to `http://` when HTTPS does not answer, saving the URL that worked. For `dns`, only the hostname is stored, so `https://App.Example.com/path` is saved as `app.example.com`
+    - **Example**: `cloudlygame.com.br`
+  - `type`: Monitor type (optional, `auto` by default), shown on the dashboard as **Site**, **API** or **DNS**. With `auto`, a response with a JSON or XML `Content-Type` becomes `api` and any other response, or no response, becomes `http`. `dns` is never detected automatically, so a website that is down is not monitored as a domain that resolves.
+    - Type: `String`, `auto`, `http`, `api` or `dns`
+    - **Example**: `http`
+  - `color`: Color of the monitor in the dashboard charts (optional). Empty means automatic: the first monitors without a color get blue, aqua, violet and magenta, in registration order, and the next ones get gray.
+    - Type: `String`, `#RRGGBB`
+    - **Example**: `#338ced`
+
+###### Example Request Create Monitor
+
+```sh
+curl -X POST "http://127.0.0.1:8080/api/monitors" \
+-H "Content-Type: application/json" \
+-d '{"name": "Cloudly Game", "url": "cloudlygame.com.br"}'
+```
+
+#### Update Monitor Endpoint
+
+- **URL**: `/api/monitors/<id>`
+- **Method**: `PATCH`
+- **Description**: Edits a monitor. Send only the fields that change, with the same rules as the creation. When `url` or `type` changes, the monitor is checked again right away and the check is stored in the history; changing only `name` or `color` does not check it. Send `"color": ""` to go back to the automatic color. Returns the updated monitor, `404` when it does not exist or `422` with the invalid fields.
+
+###### Example Request Update Monitor
+
+```sh
+curl -X PATCH "http://127.0.0.1:8080/api/monitors/{monitor_id}" \
+-H "Content-Type: application/json" \
+-d '{"name": "Cloudly Game Site", "color": "#9887ef"}'
+```
+
+#### Get Monitor Endpoint
+
+- **URL**: `/api/monitors/<id>`
+- **Method**: `GET`
+- **Description**: Returns a monitor, or `404` when it does not exist.
+
+###### Example Request Get Monitor
+
+```sh
+curl "http://127.0.0.1:8080/api/monitors/{monitor_id}"
+```
+
+#### Delete Monitor Endpoint
+
+- **URL**: `/api/monitors/<id>`
+- **Method**: `DELETE`
+- **Description**: Deletes a monitor and returns `{"data": {"id": "<id>", "deleted": true}}`, or `404` when it does not exist.
+
+###### Example Request Delete Monitor
+
+```sh
+curl -X DELETE "http://127.0.0.1:8080/api/monitors/{monitor_id}"
+```
+
+#### Check History Endpoint
+
+- **URL**: `/api/checks`
+- **Method**: `GET`
+- **Description**: Returns the checks of the period, oldest first, with the start and end of the period. Returns at most 20,000 checks: when the period has more, the most recent ones are kept and `truncated` comes as `true`, so the dashboard can say that the period is incomplete. Feeds the dashboard charts and the history of each monitor. Returns `400` with `invalid_range` for an unknown period or invalid dates.
+- **Query Parameters**:
+  - `range`: Period ending now (optional, `24h` by default). Ignored when `from` and `to` are sent.
+    - Type: `String`, `1h`, `6h`, `24h`, `7d`, `30d`, `2m`, `3m`, `4m`, `5m` or `6m` (`m` is a month of 30 days, `6m` is the whole retention)
+  - `from` and `to`: Exact period, such as one day picked in the calendar of the dashboard (optional, always together). `to` must be after `from`, with at most 31 days between them. The response comes with `range` set to `custom`.
+    - Type: `String`, RFC 3339 date and time
+    - **Example**: `from=2026-11-29T00:00:00-03:00&to=2026-11-30T00:00:00-03:00`
+  - `monitor_id`: Only the checks of this monitor (optional).
+    - Type: `String`
+    - **Example**: `monitor_6b10468907e709647062d2fd`
+
+Each check has `id`, `monitor_id`, `status`, `response_time`, `checked_at` and, when present, `status_code` and `error`. Checks are deleted automatically after 6 months by a TTL index on `checked_at`, and together with their monitor.
+
+###### Example Request Check History
+
+```sh
+curl "http://127.0.0.1:8080/api/checks?range=7d&monitor_id={monitor_id}"
+```
+
+###### Example Request Check History of One Day
+
+```sh
+curl "http://127.0.0.1:8080/api/checks?from=2026-11-29T00:00:00-03:00&to=2026-11-30T00:00:00-03:00"
+```
+
+#### Incidents Endpoint
+
+- **URL**: `/api/incidents`
+- **Method**: `GET`
+- **Description**: Returns the incidents that touched the period, newest first: the ones that started in it, ended in it, or are still open. Returns at most 5,000 incidents, with `truncated` as `true` when the period has more. Feeds the Incidentes page of the dashboard. Returns `400` with `invalid_range` or `invalid_state` for invalid parameters.
+- **Query Parameters**:
+  - `range`, `from` and `to`: Period, with the same values as the [Check History Endpoint](#check-history-endpoint), `7d` by default.
+  - `monitor_id`: Only the incidents of this monitor (optional).
+    - Type: `String`
+  - `state`: Only the open or only the resolved incidents (optional).
+    - Type: `String`, `open` or `resolved`
+
+Each incident has `id`, `monitor_id`, `status` (`offline` or `degraded`), `started_at`, `ended_at` (`null` while it is open), `last_checked_at`, `checks` (how many checks it lasted), `error` and `last_error` (the first and the last failure reason, when there is one) and `min_response_time`, `max_response_time` and `total_response_time` in milliseconds, to show how slow a `degraded` incident was.
+
+###### Example Request Open Incidents
+
+```sh
+curl "http://127.0.0.1:8080/api/incidents?state=open"
+```
+
+### Example Use Case
+
+#### From Registration to Deletion
+
+```sh
+API=http://127.0.0.1:8080
+
+curl -s "$API/api/health" | jq
+
+MONITOR=$(curl -s -X POST "$API/api/monitors" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "Cloudly Game", "url": "https://cloudlygame.com.br", "type": "http"}' | jq -r .data.id)
+
+curl -s -X POST "$API/api/monitors" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "Cloudly Game DNS", "url": "cloudlygame.com.br", "type": "dns"}'
+
+curl -s "$API/api/monitors" | jq '.data[] | {id, name, type, status}'
+
+curl -s "$API/api/monitors/$MONITOR" | jq
+
+curl -s "$API/api/checks?range=24h&monitor_id=$MONITOR" | jq '.data.checks'
+
+curl -s -X DELETE "$API/api/monitors/$MONITOR" | jq
+```
+
+## Monitor Status
+
+Each monitor is checked when it is registered and then once per `CHECK_INTERVAL`, starting right after the API starts:
+
+- `http` and `api`: a `GET` request to the URL with a 10 second timeout, following up to 10 redirects. The response time is measured until the response headers arrive. When the URL was registered without the scheme, `https://` is checked first and `http://` only when HTTPS does not answer, so the check can take up to 20 seconds.
+- `dns`: the domain is resolved, and the response time is the lookup time.
+
+| Status | Color on the dashboard | Meaning |
+| ------ | ---------------------- | ------- |
+| `online` | Green | Answered with a status code below `400`, or the domain resolved |
+| `degraded` | Orange | Answered with a status code below `400`, but took more than 3 seconds |
+| `offline` | Red | Answered with `400` or above, timed out, refused the connection, failed TLS or the domain was not found |
+| `unknown` | Gray | Not checked yet |
+
+| Field | Description |
+| ----- | ----------- |
+| `response_time` | Duration of the check in milliseconds |
+| `has_ssl` | `true` when the site answered over HTTPS, including `http://` URLs that redirect to `https://`. `false` when it answered only over HTTP, shown as **Sem SSL** on the dashboard. The monitor stays `online`. Omitted for `dns` and when there was no response |
+| `status_code` | HTTP status code of the response, omitted for `dns` and when there was no response |
+| `last_error` | Reason of the `offline` or `degraded` status, for example `HTTP 404 Not Found`, `Domínio não encontrado`, `Conexão recusada` or `Tempo limite excedido (10s)`. Omitted when the check succeeded |
+| `last_checked` | UTC time of the last check |
+
+The dashboard shows the protocol next to each URL: **HTTPS**, or **HTTP · Sem SSL** when `has_ssl` is `false`. It calculates the overall availability from the monitors that were already checked, counting `online` and `degraded` as available.
+
+## Incidents
+
+Every stored check also updates the incidents of its monitor, whether it comes from the scheduler, from the registration or from an edit:
+
+- A check that is `offline` or `degraded` opens an incident when the monitor has none open, or adds itself to the open one when the status is the same.
+- A check with another status closes the open incident at the time of that check. When the monitor goes from `degraded` to `offline`, or the other way around, the incident is closed and a new one is opened, so each incident has a single status.
+- Resolved incidents are deleted automatically after 6 months by a TTL index on `ended_at`, and together with their monitor.
+
+On the first startup with this version, the API rebuilds the incidents from the stored check history and records it in the `migrations` collection, so it runs only once.
+
+## Roadmap
+
+- Manual check endpoint
+- Dispatcher and workers coordinated through Redis queues and locks
+- Notifications of new and resolved incidents
+- Authentication
+
+## License
+
+This project is licensed under the terms of the [Apache License 2.0](http://www.apache.org/licenses/LICENSE-2.0). See the [LICENSE](./LICENSE) file for details.
