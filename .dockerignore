@@ -1,0 +1,9 @@
+*
+!go.mod
+!go.sum
+!main.go
+!config/
+!handlers/
+!models/
+!routes/
+!services/

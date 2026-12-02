@@ -1,0 +1,15 @@
+.env
+.env.*
+!.env.example
+
+/trackerbit-api
+/tmp/
+*.exe
+*.test
+*.out
+
+/frontend/
+
+.idea/
+.vscode/
+.DS_Store
