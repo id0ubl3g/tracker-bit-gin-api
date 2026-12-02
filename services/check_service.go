@@ -1,0 +1,131 @@
+package services
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/id0ubl3g/tracker-bit-gin-api/models"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+)
+
+const (
+	ChecksCollection = "checks"
+	checkIDPrefix    = "check_"
+	maxChecksPerPage = 20000
+)
+
+var ErrInvalidRange = errors.New("período inválido")
+
+type CheckService struct {
+	db         *mongo.Database
+	collection *mongo.Collection
+	incidents  *IncidentService
+}
+
+func NewCheckService(db *mongo.Database, incidents *IncidentService) *CheckService {
+	return &CheckService{db: db, collection: db.Collection(ChecksCollection), incidents: incidents}
+}
+
+func (s *CheckService) EnsureSchema(ctx context.Context) error {
+	return ensureCollection(ctx, s.db, ChecksCollection, []mongo.IndexModel{
+		{Keys: bson.D{{Key: "monitor_id", Value: 1}, {Key: "checked_at", Value: -1}}, Options: options.Index().SetName("monitor_checked_at")},
+		{Keys: bson.D{{Key: "checked_at", Value: 1}}, Options: options.Index().SetName("checked_at_ttl").SetExpireAfterSeconds(int32(models.CheckRetention.Seconds()))},
+	})
+}
+
+func (s *CheckService) Record(ctx context.Context, monitorID string, result CheckResult) error {
+	check := models.Check{
+		ID:           checkIDPrefix + bson.NewObjectID().Hex(),
+		MonitorID:    monitorID,
+		Status:       result.Status,
+		ResponseTime: result.ResponseTime,
+		StatusCode:   result.StatusCode,
+		Error:        result.Error,
+		CheckedAt:    result.CheckedAt,
+	}
+	if _, err := s.collection.InsertOne(ctx, check); err != nil {
+		return fmt.Errorf("registrar verificação: %w", err)
+	}
+	return s.incidents.Track(ctx, check)
+}
+
+func (s *CheckService) History(ctx context.Context, rangeKey models.CheckRange, monitorID string) (*models.CheckHistory, error) {
+	duration, ok := rangeKey.Duration()
+	if !ok {
+		return nil, ErrInvalidRange
+	}
+	to := time.Now().UTC().Truncate(time.Millisecond)
+	return s.between(ctx, rangeKey, to.Add(-duration), to, monitorID)
+}
+
+func (s *CheckService) HistoryBetween(ctx context.Context, from, to time.Time, monitorID string) (*models.CheckHistory, error) {
+	from = from.UTC().Truncate(time.Millisecond)
+	to = to.UTC().Truncate(time.Millisecond)
+	if !to.After(from) || to.Sub(from) > models.MaxCustomRange {
+		return nil, ErrInvalidRange
+	}
+	return s.between(ctx, models.CheckRangeCustom, from, to, monitorID)
+}
+
+func (s *CheckService) between(ctx context.Context, rangeKey models.CheckRange, from, to time.Time, monitorID string) (*models.CheckHistory, error) {
+	filter := bson.D{{Key: "checked_at", Value: bson.D{{Key: "$gte", Value: from}, {Key: "$lte", Value: to}}}}
+	if monitorID != "" {
+		filter = append(filter, bson.E{Key: "monitor_id", Value: monitorID})
+	}
+
+	cursor, err := s.collection.Find(ctx, filter, options.Find().
+		SetSort(bson.D{{Key: "checked_at", Value: -1}}).
+		SetLimit(maxChecksPerPage+1))
+	if err != nil {
+		return nil, fmt.Errorf("buscar verificações: %w", err)
+	}
+
+	checks := []models.Check{}
+	if err := cursor.All(ctx, &checks); err != nil {
+		return nil, fmt.Errorf("ler verificações: %w", err)
+	}
+	truncated := len(checks) > maxChecksPerPage
+	if truncated {
+		checks = checks[:maxChecksPerPage]
+	}
+	slices.Reverse(checks)
+	return &models.CheckHistory{Range: rangeKey, From: from, To: to, Truncated: truncated, Checks: checks}, nil
+}
+
+func (s *CheckService) DeleteByMonitor(ctx context.Context, monitorID string) error {
+	if _, err := s.collection.DeleteMany(ctx, bson.D{{Key: "monitor_id", Value: monitorID}}); err != nil {
+		return fmt.Errorf("excluir verificações do monitor %s: %w", monitorID, err)
+	}
+	return s.incidents.DeleteByMonitor(ctx, monitorID)
+}
+
+func (s *CheckService) BackfillFromMonitors(ctx context.Context, monitors []models.Monitor) error {
+	for _, m := range monitors {
+		if m.LastChecked == nil {
+			continue
+		}
+		count, err := s.collection.CountDocuments(ctx, bson.D{{Key: "monitor_id", Value: m.ID}}, options.Count().SetLimit(1))
+		if err != nil {
+			return fmt.Errorf("contar verificações: %w", err)
+		}
+		if count > 0 {
+			continue
+		}
+		err = s.Record(ctx, m.ID, CheckResult{
+			Status:       m.Status,
+			ResponseTime: m.ResponseTime,
+			StatusCode:   m.StatusCode,
+			Error:        m.LastError,
+			CheckedAt:    *m.LastChecked,
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
