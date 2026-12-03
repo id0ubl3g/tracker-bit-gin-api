@@ -483,6 +483,10 @@ Each `http` and `api` check also stores `timings`, in milliseconds and summed ov
 
 The slow limit is the `slow_after_ms` of the monitor when it has one. Without it, the limit comes from the history: once an hour the scheduler reads the median response time of each monitor over the last 7 days, without offline checks and maintenance, and saves it as `normal_ms`. The limit, saved as `auto_slow_after_ms`, is 3 times the normal time and at least 300 ms above it, never above 1500 ms. A site that answers in 25 ms turns `degraded` above 325 ms, and one that answers in 190 ms above 570 ms. A monitor with fewer than 60 checks in those 7 days uses the default of 1500 ms.
 
+A new monitor is still learning for its first 3 days, shown in `learning_ends_at`: its limit starts at 1500 ms and eases down each hour, reaching the automatic one when the history covers 3 days, so a few hours of checks do not set a tight limit.
+
+A slow check turns the monitor `degraded` only when at least 3 of its last 5 checks were slow. A lone slow check is saved as `online`, with its response time, and shows as a peak on the charts without opening an instability. Other problems, such as packet loss, count on the first check.
+
 | Field | Description |
 | ----- | ----------- |
 | `response_time` | The main number in milliseconds: the `metric` of an `http` or `api` monitor (`server` by default), the lookup time for `dns`, the median round trip for `ping` and the connection time for `port` |
