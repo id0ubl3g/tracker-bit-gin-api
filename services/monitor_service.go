@@ -582,3 +582,34 @@ func detectType(result CheckResult) models.MonitorType {
 	}
 	return models.MonitorTypeHTTP
 }
+
+// RefreshNormals saves, for each monitor, its normal response time over the
+// last models.NormalWindow and the automatic slow limit drawn from it. A
+// monitor with fewer than models.MinNormalChecks checks keeps none, and uses
+// the default limit.
+func (s *MonitorService) RefreshNormals(ctx context.Context, now time.Time) error {
+	normals, err := s.checks.NormalResponseTimes(ctx, now.Add(-models.NormalWindow))
+	if err != nil {
+		return err
+	}
+	monitors, err := s.List(ctx)
+	if err != nil {
+		return err
+	}
+	for _, m := range monitors {
+		normal, ok := normals[m.ID]
+		var update bson.D
+		if ok && normal.Checks >= models.MinNormalChecks && normal.Median > 0 {
+			update = bson.D{{Key: "$set", Value: bson.D{
+				{Key: "normal_ms", Value: normal.Median.Milliseconds()},
+				{Key: "auto_slow_after_ms", Value: models.AutoSlowAfter(normal.Median).Milliseconds()},
+			}}}
+		} else {
+			update = bson.D{{Key: "$unset", Value: bson.D{{Key: "normal_ms", Value: ""}, {Key: "auto_slow_after_ms", Value: ""}}}}
+		}
+		if _, err := s.collection.UpdateByID(ctx, m.ID, update); err != nil {
+			return fmt.Errorf("salvar tempo normal: %w", err)
+		}
+	}
+	return nil
+}

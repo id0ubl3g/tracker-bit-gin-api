@@ -90,15 +90,20 @@ type Monitor struct {
 	// the answer.
 	DetectedProvider string `json:"detected_provider,omitempty" bson:"detected_provider,omitempty"`
 	// DNSProvider answers the DNS of the domain, read from its name servers.
-	DNSProvider  string        `json:"dns_provider,omitempty" bson:"dns_provider,omitempty"`
-	Measures     *Measures     `json:"measures,omitempty" bson:"measures,omitempty"`
-	Status       MonitorStatus `json:"status" bson:"status"`
-	ResponseTime int64         `json:"response_time" bson:"response_time"`
-	HasSSL       *bool         `json:"has_ssl,omitempty" bson:"has_ssl,omitempty"`
-	StatusCode   int           `json:"status_code,omitempty" bson:"status_code,omitempty"`
-	LastError    string        `json:"last_error,omitempty" bson:"last_error,omitempty"`
-	LastChecked  *time.Time    `json:"last_checked" bson:"last_checked"`
-	CreatedAt    time.Time     `json:"created_at" bson:"created_at"`
+	DNSProvider string `json:"dns_provider,omitempty" bson:"dns_provider,omitempty"`
+	// NormalMs is the median response time of the last NormalWindow, and
+	// AutoSlowAfterMs the slow limit drawn from it, used when the monitor sets
+	// no slow_after_ms. Both are refreshed by the scheduler.
+	NormalMs        int64         `json:"normal_ms,omitempty" bson:"normal_ms,omitempty"`
+	AutoSlowAfterMs int64         `json:"auto_slow_after_ms,omitempty" bson:"auto_slow_after_ms,omitempty"`
+	Measures        *Measures     `json:"measures,omitempty" bson:"measures,omitempty"`
+	Status          MonitorStatus `json:"status" bson:"status"`
+	ResponseTime    int64         `json:"response_time" bson:"response_time"`
+	HasSSL          *bool         `json:"has_ssl,omitempty" bson:"has_ssl,omitempty"`
+	StatusCode      int           `json:"status_code,omitempty" bson:"status_code,omitempty"`
+	LastError       string        `json:"last_error,omitempty" bson:"last_error,omitempty"`
+	LastChecked     *time.Time    `json:"last_checked" bson:"last_checked"`
+	CreatedAt       time.Time     `json:"created_at" bson:"created_at"`
 
 	// Filled when the monitor is read: status becomes maintenance,
 	// and measured_status keeps what the last check found.
@@ -135,8 +140,29 @@ func (m Monitor) HostedBy() string {
 }
 
 // DefaultSlowAfter is the response time above which a monitor is degraded,
-// unless the monitor sets its own slow_after_ms.
+// unless the monitor sets its own slow_after_ms or has history enough for an
+// automatic limit. It is also the highest automatic limit.
 const DefaultSlowAfter = 1500 * time.Millisecond
+
+const (
+	// NormalWindow is how far back the normal response time of a monitor is
+	// read, and MinNormalChecks how many checks it needs before it is used.
+	NormalWindow    = 7 * 24 * time.Hour
+	MinNormalChecks = 60
+	// A response is slow when it is autoSlowFactor times the normal one and
+	// autoSlowExtra above it, so a fast site does not turn degraded on a few
+	// milliseconds.
+	autoSlowFactor = 3
+	autoSlowExtra  = 300 * time.Millisecond
+)
+
+// AutoSlowAfter is the slow limit for a monitor whose normal response time
+// is normal: autoSlowFactor times it and autoSlowExtra above it, never above
+// DefaultSlowAfter.
+func AutoSlowAfter(normal time.Duration) time.Duration {
+	limit := max(autoSlowFactor*normal, normal+autoSlowExtra)
+	return min(limit, DefaultSlowAfter)
+}
 
 func (m Monitor) ResponseMetric() ResponseMetric {
 	if m.Metric == "" {
@@ -148,6 +174,9 @@ func (m Monitor) ResponseMetric() ResponseMetric {
 func (m Monitor) SlowAfter() time.Duration {
 	if m.SlowAfterMs > 0 {
 		return time.Duration(m.SlowAfterMs) * time.Millisecond
+	}
+	if m.AutoSlowAfterMs > 0 {
+		return time.Duration(m.AutoSlowAfterMs) * time.Millisecond
 	}
 	return DefaultSlowAfter
 }

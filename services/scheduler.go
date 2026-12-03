@@ -32,7 +32,9 @@ const (
 	// Normal response times are the median of the last baselineSize results,
 	// used only after minBaseline of them.
 	baselineSize = 30
-	minBaseline  = 5
+	// normalsRefresh is how often the automatic slow limits are recomputed.
+	normalsRefresh = time.Hour
+	minBaseline    = 5
 	// A check is abnormally slow at slowRatio times its normal and at least
 	// slowExtraMs above it. The floor is low because it only counts when
 	// several sites are slow together: a site that answers in 25 ms and
@@ -64,6 +66,8 @@ type Scheduler struct {
 
 	mu        sync.Mutex
 	baselines map[string][]int64
+	// normalsAt is when the normal response times were last refreshed.
+	normalsAt time.Time
 	control   []int64
 }
 
@@ -105,6 +109,7 @@ type round struct {
 func (s *Scheduler) runRound(ctx context.Context) {
 	started := time.Now()
 	defer s.beat(ctx)
+	s.refreshNormals(ctx, started)
 	listCtx, cancel := context.WithTimeout(ctx, schedulerListTimeout)
 	monitors, err := s.monitors.List(listCtx)
 	cancel()
@@ -376,4 +381,19 @@ func median(values []int64) int64 {
 	sorted := slices.Clone(values)
 	slices.Sort(sorted)
 	return sorted[len(sorted)/2]
+}
+
+// refreshNormals updates the automatic slow limits once an hour, before the
+// round, so the checks of the round already use them.
+func (s *Scheduler) refreshNormals(ctx context.Context, now time.Time) {
+	if !s.normalsAt.IsZero() && now.Sub(s.normalsAt) < normalsRefresh {
+		return
+	}
+	refreshCtx, cancel := context.WithTimeout(ctx, schedulerListTimeout)
+	defer cancel()
+	if err := s.monitors.RefreshNormals(refreshCtx, now); err != nil {
+		log.Printf("verificação periódica: tempo normal dos monitores: %v", err)
+		return
+	}
+	s.normalsAt = now
 }

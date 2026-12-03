@@ -84,6 +84,44 @@ func (s *CheckService) RecentResponseTimes(ctx context.Context, monitorID string
 	return times, nil
 }
 
+// NormalResponseTimes is the median response time of each monitor since a
+// moment, and how many checks it came from. Offline checks and maintenance
+// tell nothing about the speed of a site and are left out.
+func (s *CheckService) NormalResponseTimes(ctx context.Context, since time.Time) (map[string]NormalResponse, error) {
+	cursor, err := s.collection.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$match", Value: bson.D{
+			{Key: "checked_at", Value: bson.D{{Key: "$gte", Value: since}}},
+			{Key: "status", Value: bson.D{{Key: "$nin", Value: bson.A{models.MonitorStatusOffline, models.MonitorStatusMaintenance}}}},
+		}}},
+		{{Key: "$group", Value: bson.D{
+			{Key: "_id", Value: "$monitor_id"},
+			{Key: "checks", Value: bson.D{{Key: "$sum", Value: 1}}},
+			{Key: "median", Value: bson.D{{Key: "$median", Value: bson.D{{Key: "input", Value: "$response_time"}, {Key: "method", Value: "approximate"}}}}},
+		}}},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("calcular tempo normal: %w", err)
+	}
+	var rows []struct {
+		MonitorID string  `bson:"_id"`
+		Checks    int     `bson:"checks"`
+		Median    float64 `bson:"median"`
+	}
+	if err := cursor.All(ctx, &rows); err != nil {
+		return nil, fmt.Errorf("ler tempo normal: %w", err)
+	}
+	normals := make(map[string]NormalResponse, len(rows))
+	for _, r := range rows {
+		normals[r.MonitorID] = NormalResponse{Median: time.Duration(r.Median) * time.Millisecond, Checks: r.Checks}
+	}
+	return normals, nil
+}
+
+type NormalResponse struct {
+	Median time.Duration
+	Checks int
+}
+
 func (s *CheckService) History(ctx context.Context, rangeKey models.CheckRange, monitorID string) (*models.CheckHistory, error) {
 	duration, ok := rangeKey.Duration()
 	if !ok {
