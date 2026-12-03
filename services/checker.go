@@ -45,6 +45,9 @@ type CheckResult struct {
 	DNSProvider  string
 	CheckedAt    time.Time
 	hostNotFound bool
+	// localFailure is set when the check failed for lack of a resource of the
+	// server itself (file descriptors, buffers), which says nothing about the site.
+	localFailure bool
 }
 
 type Checker struct {
@@ -137,6 +140,7 @@ func (c *Checker) checkHTTP(ctx context.Context, url string, slowAfter time.Dura
 	if err != nil {
 		result := offline(elapsed, describeError(err))
 		result.hostNotFound = isHostNotFound(err)
+		result.localFailure = isLocalFailure(err)
 		result.Timings = phases.result()
 		return result
 	}
@@ -306,6 +310,13 @@ func isHostNotFound(err error) bool {
 	return errors.As(err, &dnsErr) && dnsErr.IsNotFound
 }
 
+// isLocalFailure tells a failure of the server's own resources, whatever the
+// target. Errors that depend on the target, such as an IPv6-only site on a
+// server without IPv6, are not local: they would discard every round.
+func isLocalFailure(err error) bool {
+	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.ENOBUFS)
+}
+
 func describeError(err error) string {
 	var dnsErr *net.DNSError
 	var certErr *tls.CertificateVerificationError
@@ -330,6 +341,8 @@ func describeError(err error) string {
 		return "Conexão recusada"
 	case errors.Is(err, syscall.ECONNRESET):
 		return "Conexão encerrada pelo servidor"
+	case isLocalFailure(err):
+		return "Falha de recursos no servidor do TrackerBit"
 	case errors.As(err, &dnsErr):
 		return "Falha na consulta DNS"
 	default:

@@ -60,6 +60,11 @@ const (
 	// normal, and controlExtraMs more, to reach the reference hosts.
 	controlRatio   = 3.0
 	controlExtraMs = 150
+	// The times of suspect rounds are learned as the new normal only after
+	// the rounds stay suspect for adaptAfter: a passing slowness of the
+	// server (a backup, a big download) does not become the normal of the
+	// sites, and a lasting change (the server moved) still does.
+	adaptAfter = 30 * time.Minute
 )
 
 type Scheduler struct {
@@ -76,6 +81,9 @@ type Scheduler struct {
 	// normalsAt is when the normal response times were last refreshed.
 	normalsAt time.Time
 	control   []int64
+	// suspectSince is when the rounds started to be suspect, zero when the
+	// last round was trusted.
+	suspectSince time.Time
 }
 
 func NewScheduler(monitors *MonitorService, checker *Checker, checks *CheckService, connectivity *ConnectivityProbe, interval time.Duration) *Scheduler {
@@ -111,6 +119,9 @@ type round struct {
 	results    []roundResult
 	controlMs  int64
 	controlErr error
+	// endErr is the server's connectivity at the end of the round, measured
+	// only when a check failed without an answer.
+	endErr error
 }
 
 func (s *Scheduler) runRound(ctx context.Context) {
@@ -147,8 +158,9 @@ func (s *Scheduler) runRound(ctx context.Context) {
 			return
 		}
 		reason := s.assess(r)
-		s.learn(r)
 		if reason == "" {
+			s.trusted()
+			s.learn(r)
 			s.save(ctx, r.results)
 			return
 		}
@@ -163,6 +175,9 @@ func (s *Scheduler) runRound(ctx context.Context) {
 		}
 		// The times of this round say more about the server than about the
 		// sites. Only an HTTP error is kept, since the site itself answered it.
+		if s.lastingSuspicion(started) {
+			s.learn(r)
+		}
 		var kept []roundResult
 		for _, rr := range r.results {
 			if rr.result.StatusCode >= 400 || rr.result.Status == models.MonitorStatusMaintenance {
@@ -212,7 +227,23 @@ func (s *Scheduler) collect(ctx context.Context, monitors []models.Monitor) roun
 	}
 	wg.Wait()
 	r.results = results
+	// The control ran at the start of the round: a network lost during the
+	// round would turn every later check into an outage of its site.
+	if needsEndProbe(results) {
+		_, r.endErr = s.connectivity.Measure(ctx)
+	}
 	return r
+}
+
+// needsEndProbe tells whether a check of the round failed without an answer,
+// the only failure the server's own network can cause.
+func needsEndProbe(results []roundResult) bool {
+	for _, rr := range results {
+		if rr.result.Status == models.MonitorStatusOffline && !rr.result.responded() {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Scheduler) confirmedCheck(ctx context.Context, monitor models.Monitor) CheckResult {
@@ -268,6 +299,14 @@ func (s *Scheduler) assess(r round) string {
 	if r.controlErr != nil {
 		return r.controlErr.Error()
 	}
+	if r.endErr != nil {
+		return r.endErr.Error() + " ao fim da rodada"
+	}
+	for _, rr := range r.results {
+		if rr.result.localFailure {
+			return "falha de recursos no servidor: " + rr.result.Error
+		}
+	}
 	if s.connectivity.Enabled() && len(s.control) >= minBaseline {
 		normal := median(s.control)
 		if float64(r.controlMs) >= float64(normal)*controlRatio && r.controlMs-normal >= controlExtraMs {
@@ -303,9 +342,28 @@ func (s *Scheduler) assess(r round) string {
 	return ""
 }
 
-// learn updates what is normal for the server and for each monitor. It also
-// learns from discarded rounds, so a lasting change becomes the new normal
-// in a few rounds instead of every round being discarded.
+// trusted records that the last round could be trusted.
+func (s *Scheduler) trusted() {
+	s.mu.Lock()
+	s.suspectSince = time.Time{}
+	s.mu.Unlock()
+}
+
+// lastingSuspicion tells whether the rounds have been suspect for adaptAfter,
+// counting from the first suspect round.
+func (s *Scheduler) lastingSuspicion(now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.suspectSince.IsZero() {
+		s.suspectSince = now
+	}
+	return now.Sub(s.suspectSince) >= adaptAfter
+}
+
+// learn updates what is normal for the server and for each monitor. Trusted
+// rounds always teach it; a discarded round only once the suspicion has
+// lasted adaptAfter, so a lasting change becomes the new normal instead of
+// every round being discarded, and a passing one does not.
 func (s *Scheduler) learn(r round) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

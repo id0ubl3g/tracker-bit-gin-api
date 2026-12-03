@@ -155,7 +155,9 @@ func (c *Checker) checkPort(ctx context.Context, address string, slowAfter time.
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(ips[0], port))
 	latency := time.Since(dialStart)
 	if err != nil {
-		return offline(latency, describeError(err))
+		result := offline(latency, describeError(err))
+		result.localFailure = isLocalFailure(err)
+		return result
 	}
 	_ = conn.Close()
 
