@@ -409,7 +409,7 @@ curl "http://127.0.0.1:8080/api/checks?from=2026-11-29T00:00:00-03:00&to=2026-11
 
 - **URL**: `/api/incidents`
 - **Method**: `GET`
-- **Description**: Returns the incidents that touched the period, newest first: the ones that started in it, ended in it, or are still open. Returns at most 5,000 incidents, with `truncated` as `true` when the period has more. Feeds the Incidentes page of the dashboard. Returns `400` with `invalid_range` or `invalid_state` for invalid parameters.
+- **Description**: Returns the incidents that touched the period, newest first: the ones that started in it, ended in it, or are still open. Returns at most 5,000 incidents, with `truncated` as `true` when the period has more, and a `summary` of every incident of the period, whatever `state` and the limit. Feeds the Incidentes page of the dashboard. Returns `400` with `invalid_range` or `invalid_state` for invalid parameters.
 - **Query Parameters**:
   - `range`, `from` and `to`: Period, with the same values as the [Check History Endpoint](#check-history-endpoint), `7d` by default.
   - `monitor_id`: Only the incidents of this monitor (optional).
@@ -418,6 +418,15 @@ curl "http://127.0.0.1:8080/api/checks?from=2026-11-29T00:00:00-03:00&to=2026-11
     - Type: `String`, `open` or `resolved`
 
 Each incident has `id`, `monitor_id`, `status` (`offline` or `degraded`), `started_at`, `ended_at` (`null` while it is open), `last_checked_at`, `recovering_since` (set while a `degraded` incident is in its one hour recovery window, otherwise `null`), `checks` (how many slow or failed checks it had), `error` and `last_error` (the first and the last failure reason, when there is one) and `min_response_time`, `max_response_time` and `total_response_time` in milliseconds, to show how slow a `degraded` incident was.
+
+`summary` treats the two kinds differently. A fall ends when the site answers again, so `outages` has `open` (going on) and `resolved` (ended in the period). An instability is an alert, not something resolved: it can last minutes or days, so `instability` has `active` (monitors unstable now, stabilizing ones included), `stabilizing` (the active ones in their recovery window), `alerts` (instabilities that started in the period) and `unstable_ms` (the time of instability inside the period, summed over the monitors, without the recovery windows).
+
+```json
+"summary": {
+  "outages": { "open": 0, "resolved": 4 },
+  "instability": { "active": 2, "stabilizing": 1, "alerts": 33, "unstable_ms": 37282362 }
+}
+```
 
 ###### Example Request Open Incidents
 
