@@ -587,7 +587,8 @@ func detectType(result CheckResult) models.MonitorType {
 // RefreshNormals saves, for each monitor, its normal response time over the
 // last models.NormalWindow and the automatic slow limit drawn from it. A
 // monitor with fewer than models.MinNormalChecks checks keeps none, and uses
-// the default limit.
+// the default limit; one with less than models.LearningPeriod of history is
+// still learning, and its limit eases down to the automatic one.
 func (s *MonitorService) RefreshNormals(ctx context.Context, now time.Time) error {
 	normals, err := s.checks.NormalResponseTimes(ctx, now.Add(-models.NormalWindow))
 	if err != nil {
@@ -601,12 +602,19 @@ func (s *MonitorService) RefreshNormals(ctx context.Context, now time.Time) erro
 		normal, ok := normals[m.ID]
 		var update bson.D
 		if ok && normal.Checks >= models.MinNormalChecks && normal.Median > 0 {
-			update = bson.D{{Key: "$set", Value: bson.D{
+			history := now.Sub(normal.First)
+			set := bson.D{
 				{Key: "normal_ms", Value: normal.Median.Milliseconds()},
-				{Key: "auto_slow_after_ms", Value: models.AutoSlowAfter(normal.Median).Milliseconds()},
-			}}}
+				{Key: "auto_slow_after_ms", Value: models.LearningSlowAfter(normal.Median, history).Milliseconds()},
+			}
+			if history < models.LearningPeriod {
+				set = append(set, bson.E{Key: "learning_ends_at", Value: normal.First.Add(models.LearningPeriod)})
+				update = bson.D{{Key: "$set", Value: set}}
+			} else {
+				update = bson.D{{Key: "$set", Value: set}, {Key: "$unset", Value: bson.D{{Key: "learning_ends_at", Value: ""}}}}
+			}
 		} else {
-			update = bson.D{{Key: "$unset", Value: bson.D{{Key: "normal_ms", Value: ""}, {Key: "auto_slow_after_ms", Value: ""}}}}
+			update = bson.D{{Key: "$unset", Value: bson.D{{Key: "normal_ms", Value: ""}, {Key: "auto_slow_after_ms", Value: ""}, {Key: "learning_ends_at", Value: ""}}}}
 		}
 		if _, err := s.collection.UpdateByID(ctx, m.ID, update); err != nil {
 			return fmt.Errorf("salvar tempo normal: %w", err)

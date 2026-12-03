@@ -94,16 +94,19 @@ type Monitor struct {
 	// NormalMs is the median response time of the last NormalWindow, and
 	// AutoSlowAfterMs the slow limit drawn from it, used when the monitor sets
 	// no slow_after_ms. Both are refreshed by the scheduler.
-	NormalMs        int64         `json:"normal_ms,omitempty" bson:"normal_ms,omitempty"`
-	AutoSlowAfterMs int64         `json:"auto_slow_after_ms,omitempty" bson:"auto_slow_after_ms,omitempty"`
-	Measures        *Measures     `json:"measures,omitempty" bson:"measures,omitempty"`
-	Status          MonitorStatus `json:"status" bson:"status"`
-	ResponseTime    int64         `json:"response_time" bson:"response_time"`
-	HasSSL          *bool         `json:"has_ssl,omitempty" bson:"has_ssl,omitempty"`
-	StatusCode      int           `json:"status_code,omitempty" bson:"status_code,omitempty"`
-	LastError       string        `json:"last_error,omitempty" bson:"last_error,omitempty"`
-	LastChecked     *time.Time    `json:"last_checked" bson:"last_checked"`
-	CreatedAt       time.Time     `json:"created_at" bson:"created_at"`
+	NormalMs        int64 `json:"normal_ms,omitempty" bson:"normal_ms,omitempty"`
+	AutoSlowAfterMs int64 `json:"auto_slow_after_ms,omitempty" bson:"auto_slow_after_ms,omitempty"`
+	// LearningEndsAt is when the monitor will have LearningPeriod of history.
+	// Until then its automatic limit eases down from DefaultSlowAfter.
+	LearningEndsAt *time.Time    `json:"learning_ends_at,omitempty" bson:"learning_ends_at,omitempty"`
+	Measures       *Measures     `json:"measures,omitempty" bson:"measures,omitempty"`
+	Status         MonitorStatus `json:"status" bson:"status"`
+	ResponseTime   int64         `json:"response_time" bson:"response_time"`
+	HasSSL         *bool         `json:"has_ssl,omitempty" bson:"has_ssl,omitempty"`
+	StatusCode     int           `json:"status_code,omitempty" bson:"status_code,omitempty"`
+	LastError      string        `json:"last_error,omitempty" bson:"last_error,omitempty"`
+	LastChecked    *time.Time    `json:"last_checked" bson:"last_checked"`
+	CreatedAt      time.Time     `json:"created_at" bson:"created_at"`
 
 	// Filled when the monitor is read: status becomes maintenance,
 	// and measured_status keeps what the last check found.
@@ -149,6 +152,9 @@ const (
 	// read, and MinNormalChecks how many checks it needs before it is used.
 	NormalWindow    = 7 * 24 * time.Hour
 	MinNormalChecks = 60
+	// LearningPeriod is how much history a monitor needs before its automatic
+	// limit is used in full.
+	LearningPeriod = 3 * 24 * time.Hour
 	// A response is slow when it is autoSlowFactor times the normal one and
 	// autoSlowExtra above it, so a fast site does not turn degraded on a few
 	// milliseconds.
@@ -162,6 +168,18 @@ const (
 func AutoSlowAfter(normal time.Duration) time.Duration {
 	limit := max(autoSlowFactor*normal, normal+autoSlowExtra)
 	return min(limit, DefaultSlowAfter)
+}
+
+// LearningSlowAfter is the automatic limit while a monitor is learning: it
+// starts at DefaultSlowAfter and eases down to AutoSlowAfter as history
+// covers LearningPeriod, so a few hours of checks do not set a tight limit.
+func LearningSlowAfter(normal, history time.Duration) time.Duration {
+	limit := AutoSlowAfter(normal)
+	if history >= LearningPeriod {
+		return limit
+	}
+	progress := max(0, float64(history)/float64(LearningPeriod))
+	return limit + time.Duration(float64(DefaultSlowAfter-limit)*(1-progress))
 }
 
 func (m Monitor) ResponseMetric() ResponseMetric {

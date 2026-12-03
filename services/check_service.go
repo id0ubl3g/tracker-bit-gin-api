@@ -96,6 +96,7 @@ func (s *CheckService) NormalResponseTimes(ctx context.Context, since time.Time)
 		{{Key: "$group", Value: bson.D{
 			{Key: "_id", Value: "$monitor_id"},
 			{Key: "checks", Value: bson.D{{Key: "$sum", Value: 1}}},
+			{Key: "first", Value: bson.D{{Key: "$min", Value: "$checked_at"}}},
 			{Key: "median", Value: bson.D{{Key: "$median", Value: bson.D{{Key: "input", Value: "$response_time"}, {Key: "method", Value: "approximate"}}}}},
 		}}},
 	})
@@ -103,16 +104,17 @@ func (s *CheckService) NormalResponseTimes(ctx context.Context, since time.Time)
 		return nil, fmt.Errorf("calcular tempo normal: %w", err)
 	}
 	var rows []struct {
-		MonitorID string  `bson:"_id"`
-		Checks    int     `bson:"checks"`
-		Median    float64 `bson:"median"`
+		MonitorID string    `bson:"_id"`
+		Checks    int       `bson:"checks"`
+		Median    float64   `bson:"median"`
+		First     time.Time `bson:"first"`
 	}
 	if err := cursor.All(ctx, &rows); err != nil {
 		return nil, fmt.Errorf("ler tempo normal: %w", err)
 	}
 	normals := make(map[string]NormalResponse, len(rows))
 	for _, r := range rows {
-		normals[r.MonitorID] = NormalResponse{Median: time.Duration(r.Median) * time.Millisecond, Checks: r.Checks}
+		normals[r.MonitorID] = NormalResponse{Median: time.Duration(r.Median) * time.Millisecond, Checks: r.Checks, First: r.First}
 	}
 	return normals, nil
 }
@@ -120,6 +122,8 @@ func (s *CheckService) NormalResponseTimes(ctx context.Context, since time.Time)
 type NormalResponse struct {
 	Median time.Duration
 	Checks int
+	// First is the oldest check in the window: how far the history goes.
+	First time.Time
 }
 
 func (s *CheckService) History(ctx context.Context, rangeKey models.CheckRange, monitorID string) (*models.CheckHistory, error) {
