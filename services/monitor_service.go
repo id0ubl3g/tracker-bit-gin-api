@@ -23,6 +23,7 @@ const (
 	MonitorsCollection = "monitors"
 	monitorIDPrefix    = "monitor_"
 	maxNameLength      = 100
+	maxProviderLength  = 60
 	maxURLLength       = 2048
 	minSlowAfterMs     = 100
 )
@@ -127,6 +128,7 @@ func (s *MonitorService) Create(ctx context.Context, input models.CreateMonitorI
 		Color:       normalized.Color,
 		SlowAfterMs: normalized.SlowAfterMs,
 		Metric:      normalized.Metric,
+		Provider:    normalized.Provider,
 		Position:    position,
 		CreatedAt:   time.Now().UTC().Truncate(time.Millisecond),
 	}
@@ -196,7 +198,7 @@ func (s *MonitorService) Update(ctx context.Context, id string, input models.Upd
 		return nil, err
 	}
 
-	merged := models.CreateMonitorInput{Name: current.Name, URL: current.URL, Type: current.Type, Color: current.Color, SlowAfterMs: current.SlowAfterMs, Metric: current.Metric}
+	merged := models.CreateMonitorInput{Name: current.Name, URL: current.URL, Type: current.Type, Color: current.Color, SlowAfterMs: current.SlowAfterMs, Metric: current.Metric, Provider: current.Provider}
 	if input.Name != nil {
 		merged.Name = *input.Name
 	}
@@ -215,6 +217,9 @@ func (s *MonitorService) Update(ctx context.Context, id string, input models.Upd
 	if input.Metric != nil {
 		merged.Metric = *input.Metric
 	}
+	if input.Provider != nil {
+		merged.Provider = *input.Provider
+	}
 	normalized, err := validateCreateInput(merged)
 	if err != nil {
 		return nil, err
@@ -225,6 +230,7 @@ func (s *MonitorService) Update(ctx context.Context, id string, input models.Upd
 	updated.Color = normalized.Color
 	updated.SlowAfterMs = normalized.SlowAfterMs
 	updated.Metric = normalized.Metric
+	updated.Provider = normalized.Provider
 	recheck := normalized.URL != current.URL || normalized.Type != current.Type
 	var result CheckResult
 	if recheck {
@@ -256,6 +262,8 @@ func (s *MonitorService) Update(ctx context.Context, id string, input models.Upd
 		{"redirects_to", updated.RedirectsTo, updated.RedirectsTo == ""},
 		{"metric", updated.Metric, updated.Metric == ""},
 		{"measures", updated.Measures, updated.Measures == nil},
+		{"provider", updated.Provider, updated.Provider == ""},
+		{"detected_provider", updated.DetectedProvider, updated.DetectedProvider == ""},
 	}
 	for _, field := range optional {
 		if field.empty {
@@ -312,6 +320,9 @@ func (s *MonitorService) probe(ctx context.Context, monitor *models.Monitor) Che
 	monitor.StatusCode = result.StatusCode
 	monitor.LastError = result.Error
 	monitor.Measures = result.Measures
+	if result.Provider != "" {
+		monitor.DetectedProvider = result.Provider
+	}
 	monitor.LastChecked = &result.CheckedAt
 	return result
 }
@@ -367,6 +378,9 @@ func (s *MonitorService) ApplyResult(ctx context.Context, id string, result Chec
 	} else {
 		unset = append(unset, bson.E{Key: "measures", Value: ""})
 	}
+	if result.Provider != "" {
+		set = append(set, bson.E{Key: "detected_provider", Value: result.Provider})
+	}
 	if result.FinalURL != "" {
 		set = append(set, bson.E{Key: "redirects_to", Value: result.FinalURL})
 	} else if result.responded() {
@@ -400,6 +414,11 @@ func validateCreateInput(input models.CreateMonitorInput) (models.CreateMonitorI
 		fields["name"] = "O nome é obrigatório."
 	case utf8.RuneCountInString(input.Name) > maxNameLength:
 		fields["name"] = fmt.Sprintf("O nome deve ter no máximo %d caracteres.", maxNameLength)
+	}
+
+	input.Provider = strings.Join(strings.Fields(input.Provider), " ")
+	if utf8.RuneCountInString(input.Provider) > maxProviderLength {
+		fields["provider"] = fmt.Sprintf("O provedor deve ter no máximo %d caracteres.", maxProviderLength)
 	}
 
 	if input.Color != "" && !hexColorPattern.MatchString(input.Color) {

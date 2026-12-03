@@ -37,13 +37,16 @@ type CheckResult struct {
 	Measures       *models.Measures
 	Retried        bool
 	FinalURL       string
-	CheckedAt      time.Time
-	hostNotFound   bool
+	// Provider is where the answer came from, when the checks can tell.
+	Provider     string
+	CheckedAt    time.Time
+	hostNotFound bool
 }
 
 type Checker struct {
 	client   *http.Client
 	resolver *net.Resolver
+	names    *reverseNames
 }
 
 func NewChecker() *Checker {
@@ -61,6 +64,7 @@ func NewChecker() *Checker {
 			},
 		},
 		resolver: net.DefaultResolver,
+		names:    &reverseNames{resolver: net.DefaultResolver},
 	}
 }
 
@@ -138,6 +142,10 @@ func (c *Checker) checkHTTP(ctx context.Context, url string, slowAfter time.Dura
 		Measures:     measures,
 		CheckedAt:    time.Now().UTC().Truncate(time.Millisecond),
 	}
+	result.Provider = providerFromHeaders(resp.Header)
+	if result.Provider == "" {
+		result.Provider = c.names.provider(ctx, hostIP(phases.remoteAddr()))
+	}
 	if final := resp.Request.URL.String(); final != url {
 		result.FinalURL = final
 	}
@@ -180,6 +188,14 @@ type phaseTimer struct {
 	lastConnect, lastServer   time.Duration
 	dnsStart, tlsStart, wrote time.Time
 	connectStarts             map[string]time.Time
+	remote                    string
+}
+
+// remoteAddr is the address of the server that answered the last hop.
+func (p *phaseTimer) remoteAddr() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.remote
 }
 
 func (p *phaseTimer) trace() *httptrace.ClientTrace {
@@ -206,6 +222,13 @@ func (p *phaseTimer) trace() *httptrace.ClientTrace {
 				if start, ok := p.connectStarts[network+addr]; ok && err == nil {
 					p.lastConnect = time.Since(start)
 					p.connect += p.lastConnect
+				}
+			})
+		},
+		GotConn: func(info httptrace.GotConnInfo) {
+			lock(func() {
+				if info.Conn != nil {
+					p.remote = info.Conn.RemoteAddr().String()
 				}
 			})
 		},

@@ -77,23 +77,27 @@ const (
 )
 
 type Monitor struct {
-	ID           string         `json:"id" bson:"_id"`
-	Name         string         `json:"name" bson:"name"`
-	URL          string         `json:"url" bson:"url"`
-	Type         MonitorType    `json:"type" bson:"type"`
-	Color        string         `json:"color,omitempty" bson:"color,omitempty"`
-	Position     int            `json:"position" bson:"position"`
-	SlowAfterMs  int64          `json:"slow_after_ms,omitempty" bson:"slow_after_ms,omitempty"`
-	RedirectsTo  string         `json:"redirects_to,omitempty" bson:"redirects_to,omitempty"`
-	Metric       ResponseMetric `json:"metric,omitempty" bson:"metric,omitempty"`
-	Measures     *Measures      `json:"measures,omitempty" bson:"measures,omitempty"`
-	Status       MonitorStatus  `json:"status" bson:"status"`
-	ResponseTime int64          `json:"response_time" bson:"response_time"`
-	HasSSL       *bool          `json:"has_ssl,omitempty" bson:"has_ssl,omitempty"`
-	StatusCode   int            `json:"status_code,omitempty" bson:"status_code,omitempty"`
-	LastError    string         `json:"last_error,omitempty" bson:"last_error,omitempty"`
-	LastChecked  *time.Time     `json:"last_checked" bson:"last_checked"`
-	CreatedAt    time.Time      `json:"created_at" bson:"created_at"`
+	ID          string         `json:"id" bson:"_id"`
+	Name        string         `json:"name" bson:"name"`
+	URL         string         `json:"url" bson:"url"`
+	Type        MonitorType    `json:"type" bson:"type"`
+	Color       string         `json:"color,omitempty" bson:"color,omitempty"`
+	Position    int            `json:"position" bson:"position"`
+	SlowAfterMs int64          `json:"slow_after_ms,omitempty" bson:"slow_after_ms,omitempty"`
+	RedirectsTo string         `json:"redirects_to,omitempty" bson:"redirects_to,omitempty"`
+	Metric      ResponseMetric `json:"metric,omitempty" bson:"metric,omitempty"`
+	// Provider is where the site is hosted, as the user wrote it; it wins
+	// over DetectedProvider, which the checks read from the answer.
+	Provider         string        `json:"provider,omitempty" bson:"provider,omitempty"`
+	DetectedProvider string        `json:"detected_provider,omitempty" bson:"detected_provider,omitempty"`
+	Measures         *Measures     `json:"measures,omitempty" bson:"measures,omitempty"`
+	Status           MonitorStatus `json:"status" bson:"status"`
+	ResponseTime     int64         `json:"response_time" bson:"response_time"`
+	HasSSL           *bool         `json:"has_ssl,omitempty" bson:"has_ssl,omitempty"`
+	StatusCode       int           `json:"status_code,omitempty" bson:"status_code,omitempty"`
+	LastError        string        `json:"last_error,omitempty" bson:"last_error,omitempty"`
+	LastChecked      *time.Time    `json:"last_checked" bson:"last_checked"`
+	CreatedAt        time.Time     `json:"created_at" bson:"created_at"`
 
 	// Filled when the monitor is read: status becomes maintenance,
 	// and measured_status keeps what the last check found.
@@ -109,6 +113,7 @@ type CreateMonitorInput struct {
 	Color       string         `json:"color"`
 	SlowAfterMs int64          `json:"slow_after_ms"`
 	Metric      ResponseMetric `json:"metric"`
+	Provider    string         `json:"provider"`
 }
 
 type ReorderMonitorsInput struct {
@@ -122,6 +127,16 @@ type UpdateMonitorInput struct {
 	Color       *string         `json:"color"`
 	SlowAfterMs *int64          `json:"slow_after_ms"`
 	Metric      *ResponseMetric `json:"metric"`
+	Provider    *string         `json:"provider"`
+}
+
+// HostedBy is the provider used to tell sites apart: the one the user wrote,
+// else the detected one, else "" when unknown.
+func (m Monitor) HostedBy() string {
+	if m.Provider != "" {
+		return m.Provider
+	}
+	return m.DetectedProvider
 }
 
 // DefaultSlowAfter is the response time above which a monitor is degraded,
