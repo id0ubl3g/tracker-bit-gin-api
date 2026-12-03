@@ -38,6 +38,7 @@ type mockMonitor struct {
 	url       string
 	kind      models.MonitorType
 	slowAfter int64
+	network   int64
 	behave    scenario
 }
 
@@ -110,6 +111,13 @@ func main() {
 			if mock.kind != models.MonitorTypeDNS && check.StatusCode == 0 && check.Status != models.MonitorStatusOffline {
 				check.StatusCode = 200
 			}
+			if mock.kind != models.MonitorTypeDNS && s.fail == "" {
+				// The response time is the server time; the network latency
+				// is the TCP connection, a few ms around the monitor's own.
+				latency := mock.network + rng.Int64N(6)
+				check.Measures = &models.Measures{Server: s.ms, Latency: latency, FirstVisit: s.ms + 3*latency + 4}
+				check.Timings = &models.CheckTimings{DNS: 4, Connect: latency, TLS: 2 * latency, Server: s.ms}
+			}
 			batch = append(batch, check)
 			last = check
 			if len(batch) >= batchSize {
@@ -139,6 +147,7 @@ func main() {
 			StatusCode:   last.StatusCode,
 			LastError:    last.Error,
 			LastChecked:  &last.CheckedAt,
+			Measures:     last.Measures,
 			CreatedAt:    from,
 		}
 		if mock.kind != models.MonitorTypeDNS {
@@ -164,13 +173,13 @@ func main() {
 func mockMonitors(now time.Time) []mockMonitor {
 	return []mockMonitor{
 		{
-			name: "Mock · Estável", url: "https://estavel.mock.test", kind: models.MonitorTypeHTTP,
+			name: "Mock · Estável", url: "https://estavel.mock.test", kind: models.MonitorTypeHTTP, network: 6,
 			behave: func(at time.Time, rng *rand.Rand) sample {
 				return sample{ms: 80 + rng.Int64N(70)}
 			},
 		},
 		{
-			name: "Mock · Pico no almoço", url: "https://almoco.mock.test", kind: models.MonitorTypeHTTP,
+			name: "Mock · Pico no almoço", url: "https://almoco.mock.test", kind: models.MonitorTypeHTTP, network: 14,
 			behave: func(at time.Time, rng *rand.Rand) sample {
 				if hour := at.Local().Hour(); hour == 12 && rng.Float64() < 0.6 {
 					return sample{ms: 3200 + rng.Int64N(2500)}
@@ -179,7 +188,7 @@ func mockMonitors(now time.Time) []mockMonitor {
 			},
 		},
 		{
-			name: "Mock · Oscilando", url: "https://oscilando.mock.test", kind: models.MonitorTypeHTTP,
+			name: "Mock · Oscilando", url: "https://oscilando.mock.test", kind: models.MonitorTypeHTTP, network: 22,
 			behave: func(at time.Time, rng *rand.Rand) sample {
 				if rng.Float64() < 0.03 {
 					return sample{ms: 3500 + rng.Int64N(3000)}
@@ -188,7 +197,7 @@ func mockMonitors(now time.Time) []mockMonitor {
 			},
 		},
 		{
-			name: "Mock · Com quedas", url: "https://quedas.mock.test", kind: models.MonitorTypeHTTP,
+			name: "Mock · Com quedas", url: "https://quedas.mock.test", kind: models.MonitorTypeHTTP, network: 11,
 			behave: func(at time.Time, rng *rand.Rand) sample {
 				switch ago := now.Sub(at); {
 				case ago >= 26*time.Hour && ago < 26*time.Hour+25*time.Minute:
@@ -202,7 +211,7 @@ func mockMonitors(now time.Time) []mockMonitor {
 			},
 		},
 		{
-			name: "Mock · Limite 800 ms", url: "https://limite.mock.test", kind: models.MonitorTypeAPI, slowAfter: 800,
+			name: "Mock · Limite 800 ms", url: "https://limite.mock.test", kind: models.MonitorTypeAPI, slowAfter: 800, network: 9,
 			behave: func(at time.Time, rng *rand.Rand) sample {
 				if rng.Float64() < 0.05 {
 					return sample{ms: 850 + rng.Int64N(700)}
