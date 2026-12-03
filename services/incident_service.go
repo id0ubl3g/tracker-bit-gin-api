@@ -192,6 +192,10 @@ func (s *IncidentService) between(ctx context.Context, rangeKey models.CheckRang
 	if monitorID != "" {
 		filter = append(filter, bson.E{Key: "monitor_id", Value: monitorID})
 	}
+	summary, err := s.summary(ctx, filter, from, to)
+	if err != nil {
+		return nil, err
+	}
 	switch state {
 	case models.IncidentStateOpen:
 		filter = append(filter, bson.E{Key: "ended_at", Value: nil})
@@ -213,7 +217,70 @@ func (s *IncidentService) between(ctx context.Context, rangeKey models.CheckRang
 	if truncated {
 		incidents = incidents[:maxIncidentsPerPage]
 	}
-	return &models.IncidentList{Range: rangeKey, From: from, To: to, Truncated: truncated, Incidents: incidents}, nil
+	return &models.IncidentList{Range: rangeKey, From: from, To: to, Truncated: truncated, Summary: summary, Incidents: incidents}, nil
+}
+
+// summary reads only the fields the summary needs, of every incident of the
+// period, so it does not depend on the page limit.
+func (s *IncidentService) summary(ctx context.Context, filter bson.D, from, to time.Time) (models.IncidentSummary, error) {
+	cursor, err := s.collection.Find(ctx, filter, options.Find().SetProjection(bson.D{
+		{Key: "status", Value: 1}, {Key: "started_at", Value: 1}, {Key: "ended_at", Value: 1}, {Key: "recovering_since", Value: 1},
+	}))
+	if err != nil {
+		return models.IncidentSummary{}, fmt.Errorf("resumir incidentes: %w", err)
+	}
+	var incidents []models.Incident
+	if err := cursor.All(ctx, &incidents); err != nil {
+		return models.IncidentSummary{}, fmt.Errorf("ler resumo de incidentes: %w", err)
+	}
+	return summarize(incidents, from, to, time.Now()), nil
+}
+
+func summarize(incidents []models.Incident, from, to, now time.Time) models.IncidentSummary {
+	var sum models.IncidentSummary
+	for _, inc := range incidents {
+		open := inc.EndedAt == nil
+		if inc.Status == models.MonitorStatusOffline {
+			switch {
+			case open:
+				sum.Outages.Open++
+			case !inc.EndedAt.Before(from) && !inc.EndedAt.After(to):
+				sum.Outages.Resolved++
+			}
+			continue
+		}
+		if inc.Status != models.MonitorStatusDegraded {
+			continue
+		}
+		if open {
+			sum.Instability.Active++
+			if inc.RecoveringSince != nil {
+				sum.Instability.Stabilizing++
+			}
+		}
+		if !inc.StartedAt.Before(from) && !inc.StartedAt.After(to) {
+			sum.Instability.Alerts++
+		}
+		// The recovery window does not count as instability.
+		end := now
+		switch {
+		case !open:
+			end = *inc.EndedAt
+		case inc.RecoveringSince != nil:
+			end = *inc.RecoveringSince
+		}
+		start := inc.StartedAt
+		if start.Before(from) {
+			start = from
+		}
+		if end.After(to) {
+			end = to
+		}
+		if end.After(start) {
+			sum.Instability.UnstableMs += end.Sub(start).Milliseconds()
+		}
+	}
+	return sum
 }
 
 func (s *IncidentService) DeleteByMonitor(ctx context.Context, monitorID string) error {
