@@ -94,12 +94,14 @@ This is the first stage of the project: the monitors can be registered, listed, 
   │   ├── incident.go
   │   ├── maintenance.go
   │   ├── monitor.go
-  │   └── pause.go
+  │   ├── pause.go
+  │   └── slow_limit_test.go
   ├── routes/
   │   └── routes.go
   ├── services/
   │   ├── check_service.go
   │   ├── checker.go
+  │   ├── confirm_slow_test.go
   │   ├── connectivity.go
   │   ├── incident_service.go
   │   ├── maintenance_service.go
@@ -326,7 +328,7 @@ curl -X POST "http://127.0.0.1:8080/api/monitors" \
 
 - **URL**: `/api/monitors/<id>`
 - **Method**: `PATCH`
-- **Description**: Edits a monitor. Send only the fields that change, with the same rules as the creation. When `url` or `type` changes, the monitor is checked again right away and the check is stored in the history; changing only `name`, `color` or `slow_after_ms` does not check it, and a new `slow_after_ms` applies from the next check. Send `"color": ""` to go back to the automatic color, `"slow_after_ms": 0` to go back to the default limit and `"provider": ""` to go back to the detected provider. Returns the updated monitor, `404` when it does not exist or `422` with the invalid fields.
+- **Description**: Edits a monitor. Send only the fields that change, with the same rules as the creation. When `url` or `type` changes, the monitor is checked again right away and the check is stored in the history; changing only `name`, `color` or `slow_after_ms` does not check it, and a new `slow_after_ms` applies from the next check. Send `"color": ""` to go back to the automatic color and `"slow_after_ms": 0` to go back to the limit drawn from the history. Returns the updated monitor, `404` when it does not exist or `422` with the invalid fields.
 
 ###### Example Request Update Monitor
 
@@ -495,6 +497,11 @@ A slow check turns the monitor `degraded` only when at least 3 of its last 5 che
 | `status_code` | HTTP status code of the response, omitted for `dns` and when there was no response |
 | `last_error` | Reason of the `offline` or `degraded` status, for example `HTTP 404 Not Found`, `Domínio não encontrado`, `Conexão recusada` or `Tempo limite excedido (10s)`. Omitted when the check succeeded |
 | `last_checked` | UTC time of the last check |
+| `detected_provider` | Where the site is hosted, read from the answer, see [Providers](#providers). Omitted when unknown |
+| `dns_provider` | Who answers the DNS of the domain, read from its name servers. Omitted when unknown |
+| `normal_ms` | Median response time of the last 7 days, see [Slow limit](#slow-limit). Omitted before 60 checks |
+| `auto_slow_after_ms` | Slow limit drawn from `normal_ms`, used when `slow_after_ms` is not set |
+| `learning_ends_at` | UTC time when the monitor will have 3 days of history. Omitted once it has them |
 
 The dashboard shows the protocol next to each URL: **HTTPS**, or **HTTP · Sem SSL** when `has_ssl` is `false`. It calculates the overall availability from the monitors that were already checked, counting `online` and `degraded` as available.
 
@@ -507,8 +514,8 @@ Two tools help to see instability and incidents without waiting for a real site 
 | Endpoint | Behavior | Shows |
 | -------- | -------- | ----- |
 | `/ok` | `200` right away | `online` |
-| `/slow` | `200` after 4 seconds | `degraded` all the time |
-| `/flaky` | slow 30% of the time | short instability that keeps flapping |
+| `/slow` | `200` after 4 seconds | `degraded` from the third check, once 3 of 5 are slow |
+| `/flaky` | slow 30% of the time | mostly lone peaks on the charts, and a short instability when 3 of 5 checks are slow |
 | `/cycle` | slow 5 minutes out of every 15 | instability that starts and stabilizes |
 | `/down` | `500` | an incident |
 | `/timeout` | hangs for 15 seconds | `Tempo limite excedido (10s)` |
@@ -517,7 +524,7 @@ Two tools help to see instability and incidents without waiting for a real site 
 
 With the API on Docker, register them as `http://host.docker.internal:9090/slow`. With `make api`, use `http://localhost:9090/slow`.
 
-**Seed** (`make seed`): erases the `trackerbit_mock` database and fills it with six monitors and seven days of checks, one per minute, covering a stable site, daily slowness at lunch time, flapping, incidents, a monitor with a 800 ms limit and a DNS failure, then rebuilds their incidents. It refuses any database whose name does not contain `mock`, so it never touches the real data. `go run ./cmd/seed -days 30` changes the period. Run `make api-mock` to start the API on that database with the periodic checks off, since the mock addresses do not exist.
+**Seed** (`make seed`): erases the `trackerbit_mock` database and fills it with six monitors and seven days of checks, one per minute, covering a stable site, daily slowness at lunch time, lone peaks with a slow stretch every 8 hours, incidents, a monitor with a 800 ms limit and a DNS failure, then rebuilds their incidents. The checks follow the rules of the scheduler: the [slow limit](#slow-limit) drawn from the history and 3 slow checks out of 5 for an instability. Each monitor has a provider and a DNS, and TrackerBit is shown stopped for 40 minutes 6 hours ago and with its network down for 6 minutes 2 hours ago, so the [pauses](#pauses) appear on the charts. It refuses any database whose name does not contain `mock`, so it never touches the real data. `go run ./cmd/seed -days 30` changes the period. Run `make api-mock` to start the API on that database with the periodic checks off, since the mock addresses do not exist.
 
 ## Pauses
 
