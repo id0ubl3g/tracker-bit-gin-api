@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,16 +34,21 @@ const (
 	baselineSize = 30
 	minBaseline  = 5
 	// A check is abnormally slow at slowRatio times its normal and at least
-	// slowExtraMs above it.
+	// slowExtraMs above it. The floor is low because it only counts when
+	// several sites are slow together: a site that answers in 25 ms and
+	// suddenly takes 120 ms, at the same time as others, is the server.
 	slowRatio   = 2.0
-	slowExtraMs = 100
+	slowExtraMs = 40
 	// A round is suspect when at least suspectShare of the monitors, and at
-	// least minSuspectMonitors, are abnormally slow at the same time: the
-	// common cause is the server, not the sites. Failures are not counted:
-	// when the server reaches the reference hosts, many sites down at once is
-	// a real outage (a shared provider, for example) and is recorded.
-	suspectShare       = 0.6
-	minSuspectMonitors = 3
+	// least minSuspectMonitors, are abnormally slow at the same time, hosted
+	// by at least minSuspectProviders different providers: the common cause
+	// is the server, not the sites. Slowness at a single provider is the
+	// provider's and is recorded. Failures are not counted: when the server
+	// reaches the reference hosts, many sites down at once is a real outage
+	// (a shared provider, for example) and is recorded.
+	suspectShare        = 0.6
+	minSuspectMonitors  = 3
+	minSuspectProviders = 2
 	// A round is also suspect when the server takes controlRatio times its
 	// normal, and controlExtraMs more, to reach the reference hosts.
 	controlRatio   = 3.0
@@ -70,6 +76,7 @@ func NewScheduler(monitors *MonitorService, checker *Checker, checks *CheckServi
 
 func (s *Scheduler) Run(ctx context.Context) {
 	log.Printf("verificação periódica ativa a cada %s", s.interval)
+	s.recordAbsence(ctx)
 	s.loadBaselines(ctx)
 	ticker := time.NewTicker(s.interval)
 	defer ticker.Stop()
@@ -96,6 +103,8 @@ type round struct {
 }
 
 func (s *Scheduler) runRound(ctx context.Context) {
+	started := time.Now()
+	defer s.beat(ctx)
 	listCtx, cancel := context.WithTimeout(ctx, schedulerListTimeout)
 	monitors, err := s.monitors.List(listCtx)
 	cancel()
@@ -150,6 +159,7 @@ func (s *Scheduler) runRound(ctx context.Context) {
 		}
 		log.Printf("verificação periódica: rodada descartada (%s), %d de %d resultados mantidos (erros HTTP)", reason, len(kept), len(r.results))
 		s.save(ctx, kept)
+		s.recordDiscard(ctx, started, reason)
 		return
 	}
 }
@@ -246,6 +256,7 @@ func (s *Scheduler) assess(r round) string {
 	}
 
 	eligible, affected := 0, 0
+	providers := map[string]bool{}
 	for _, rr := range r.results {
 		history := s.baselines[rr.monitor.ID]
 		if len(history) < minBaseline {
@@ -258,10 +269,16 @@ func (s *Scheduler) assess(r round) string {
 		normal := median(history)
 		if float64(rr.result.ResponseTime) >= float64(normal)*slowRatio && rr.result.ResponseTime-normal >= slowExtraMs {
 			affected++
+			// A monitor of unknown provider counts as a provider of its own.
+			provider := rr.monitor.HostedBy()
+			if provider == "" {
+				provider = "monitor:" + rr.monitor.ID
+			}
+			providers[strings.ToLower(provider)] = true
 		}
 	}
-	if eligible >= minSuspectMonitors && affected >= minSuspectMonitors && float64(affected) >= float64(eligible)*suspectShare {
-		return fmt.Sprintf("%d de %d monitores lentos ao mesmo tempo", affected, eligible)
+	if eligible >= minSuspectMonitors && affected >= minSuspectMonitors && float64(affected) >= float64(eligible)*suspectShare && len(providers) >= minSuspectProviders {
+		return fmt.Sprintf("%d de %d monitores lentos ao mesmo tempo, em %d provedores", affected, eligible, len(providers))
 	}
 	return ""
 }
@@ -297,6 +314,38 @@ func (s *Scheduler) save(ctx context.Context, results []roundResult) {
 		if err := s.checks.Record(saveCtx, rr.monitor.ID, rr.result); err != nil {
 			log.Printf("verificação periódica de %s: %v", rr.monitor.ID, err)
 		}
+	}
+}
+
+// recordAbsence records, when the checks start, the time TrackerBit was not
+// running since its last round.
+func (s *Scheduler) recordAbsence(ctx context.Context) {
+	saveCtx, cancel := context.WithTimeout(ctx, schedulerSaveTimeout)
+	defer cancel()
+	last, err := s.checks.pauses.LastRound(saveCtx)
+	if err == nil {
+		err = s.checks.pauses.Resumed(saveCtx, last, time.Now(), s.interval)
+	}
+	if err != nil {
+		log.Printf("verificação periódica: registrar o tempo parado: %v", err)
+	}
+}
+
+// recordDiscard marks the time of a discarded round as a pause of the server
+// network, so the dashboard shows it instead of an unexplained gap.
+func (s *Scheduler) recordDiscard(ctx context.Context, at time.Time, reason string) {
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), schedulerSaveTimeout)
+	defer cancel()
+	if err := s.checks.pauses.Discarded(saveCtx, at, s.interval, reason); err != nil {
+		log.Printf("verificação periódica: %v", err)
+	}
+}
+
+func (s *Scheduler) beat(ctx context.Context) {
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), schedulerSaveTimeout)
+	defer cancel()
+	if err := s.checks.pauses.Beat(saveCtx, time.Now()); err != nil {
+		log.Printf("verificação periódica: %v", err)
 	}
 }
 

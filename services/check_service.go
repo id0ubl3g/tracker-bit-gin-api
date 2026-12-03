@@ -25,13 +25,17 @@ type CheckService struct {
 	db         *mongo.Database
 	collection *mongo.Collection
 	incidents  *IncidentService
+	pauses     *PauseService
 }
 
 func NewCheckService(db *mongo.Database, incidents *IncidentService) *CheckService {
-	return &CheckService{db: db, collection: db.Collection(ChecksCollection), incidents: incidents}
+	return &CheckService{db: db, collection: db.Collection(ChecksCollection), incidents: incidents, pauses: NewPauseService(db)}
 }
 
 func (s *CheckService) EnsureSchema(ctx context.Context) error {
+	if err := s.pauses.EnsureSchema(ctx); err != nil {
+		return err
+	}
 	return ensureCollection(ctx, s.db, ChecksCollection, []mongo.IndexModel{
 		{Keys: bson.D{{Key: "monitor_id", Value: 1}, {Key: "checked_at", Value: -1}}, Options: options.Index().SetName("monitor_checked_at")},
 		{Keys: bson.D{{Key: "checked_at", Value: 1}}, Options: options.Index().SetName("checked_at_ttl").SetExpireAfterSeconds(int32(models.CheckRetention.Seconds()))},
@@ -120,7 +124,11 @@ func (s *CheckService) between(ctx context.Context, rangeKey models.CheckRange, 
 		checks = checks[:maxChecksPerPage]
 	}
 	slices.Reverse(checks)
-	return &models.CheckHistory{Range: rangeKey, From: from, To: to, Truncated: truncated, Checks: checks}, nil
+	pauses, err := s.pauses.Between(ctx, from, to)
+	if err != nil {
+		return nil, err
+	}
+	return &models.CheckHistory{Range: rangeKey, From: from, To: to, Truncated: truncated, Checks: checks, Pauses: pauses}, nil
 }
 
 func (s *CheckService) DeleteByMonitor(ctx context.Context, monitorID string) error {

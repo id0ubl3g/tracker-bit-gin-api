@@ -73,4 +73,6 @@ type CheckHistory struct {
 	To        time.Time  `json:"to"`
 	Truncated bool       `json:"truncated"`
 	Checks    []Check    `json:"checks"`
+	// Pauses are the periods TrackerBit itself could not check.
+	Pauses []Pause `json:"pauses"`
 }
