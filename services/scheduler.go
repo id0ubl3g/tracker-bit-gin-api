@@ -32,6 +32,11 @@ const (
 	// Normal response times are the median of the last baselineSize results,
 	// used only after minBaseline of them.
 	baselineSize = 30
+	// A slow check turns the monitor degraded only when at least confirmSlow
+	// of its last slowWindow checks were slow: a lone peak stays on the
+	// charts without opening an instability.
+	confirmSlow = 3
+	slowWindow  = 5
 	// normalsRefresh is how often the automatic slow limits are recomputed.
 	normalsRefresh = time.Hour
 	minBaseline    = 5
@@ -66,6 +71,8 @@ type Scheduler struct {
 
 	mu        sync.Mutex
 	baselines map[string][]int64
+	// slowRuns keeps, per monitor, whether each of its last checks was slow.
+	slowRuns map[string][]bool
 	// normalsAt is when the normal response times were last refreshed.
 	normalsAt time.Time
 	control   []int64
@@ -75,7 +82,7 @@ func NewScheduler(monitors *MonitorService, checker *Checker, checks *CheckServi
 	if interval < MinCheckInterval {
 		interval = MinCheckInterval
 	}
-	return &Scheduler{monitors: monitors, checker: checker, checks: checks, connectivity: connectivity, interval: interval, baselines: map[string][]int64{}}
+	return &Scheduler{monitors: monitors, checker: checker, checks: checks, connectivity: connectivity, interval: interval, baselines: map[string][]int64{}, slowRuns: map[string][]bool{}}
 }
 
 func (s *Scheduler) Run(ctx context.Context) {
@@ -242,6 +249,14 @@ func (s *Scheduler) loadBaselines(ctx context.Context) {
 			return
 		}
 		s.baselines[m.ID] = times
+		// The last checks, judged by the current limit, so a slowness that
+		// started before a restart is still confirmed after it.
+		limit := m.SlowAfter().Milliseconds()
+		runs := []bool{}
+		for _, t := range times[max(0, len(times)-(slowWindow-1)):] {
+			runs = append(runs, t > limit)
+		}
+		s.slowRuns[m.ID] = runs
 	}
 }
 
@@ -308,6 +323,7 @@ func (s *Scheduler) save(ctx context.Context, results []roundResult) {
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), schedulerSaveTimeout)
 	defer cancel()
 	for _, rr := range results {
+		rr.result = s.confirmSlow(rr.monitor, rr.result)
 		found, err := s.monitors.ApplyResult(saveCtx, rr.monitor.ID, rr.result)
 		if err != nil {
 			log.Printf("verificação periódica de %s: %v", rr.monitor.ID, err)
@@ -396,4 +412,31 @@ func (s *Scheduler) refreshNormals(ctx context.Context, now time.Time) {
 		return
 	}
 	s.normalsAt = now
+}
+
+// confirmSlow keeps a slow check degraded only when the slowness repeats:
+// confirmSlow of the last slowWindow checks. A lone slow check is saved as
+// online, and its response time still shows as a peak on the charts.
+func (s *Scheduler) confirmSlow(monitor models.Monitor, result CheckResult) CheckResult {
+	s.mu.Lock()
+	runs := append(s.slowRuns[monitor.ID], result.Slow)
+	if len(runs) > slowWindow {
+		runs = runs[len(runs)-slowWindow:]
+	}
+	s.slowRuns[monitor.ID] = runs
+	s.mu.Unlock()
+	if !result.Slow {
+		return result
+	}
+	slow := 0
+	for _, r := range runs {
+		if r {
+			slow++
+		}
+	}
+	if slow < confirmSlow {
+		result.Status = models.MonitorStatusOnline
+		result.Error = ""
+	}
+	return result
 }

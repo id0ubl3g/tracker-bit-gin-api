@@ -86,6 +86,7 @@ func (c *Checker) checkPing(ctx context.Context, host string, slowAfter time.Dur
 	case time.Duration(rtt)*time.Millisecond > slowAfter:
 		result.Status = models.MonitorStatusDegraded
 		result.Error = fmt.Sprintf("Resposta lenta (acima de %d ms)", slowAfter.Milliseconds())
+		result.Slow = true
 	}
 	return result
 }
@@ -168,6 +169,7 @@ func (c *Checker) checkPort(ctx context.Context, address string, slowAfter time.
 	if latency > slowAfter {
 		result.Status = models.MonitorStatusDegraded
 		result.Error = fmt.Sprintf("Resposta lenta (acima de %d ms)", slowAfter.Milliseconds())
+		result.Slow = true
 	}
 	return result
 }

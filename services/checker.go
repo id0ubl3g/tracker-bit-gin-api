@@ -26,6 +26,8 @@ const (
 )
 
 type CheckResult struct {
+	// Slow is set when the only problem of the check is its response time.
+	Slow           bool
 	Status         models.MonitorStatus
 	MeasuredStatus models.MonitorStatus
 	ResponseTime   int64
@@ -166,6 +168,7 @@ func (c *Checker) checkHTTP(ctx context.Context, url string, slowAfter time.Dura
 	case time.Duration(result.ResponseTime)*time.Millisecond > slowAfter:
 		result.Status = models.MonitorStatusDegraded
 		result.Error = fmt.Sprintf("Resposta lenta (acima de %d ms)", slowAfter.Milliseconds())
+		result.Slow = true
 	}
 	return result
 }
