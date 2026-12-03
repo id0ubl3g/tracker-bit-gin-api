@@ -36,6 +36,7 @@
   - [Example Use Case](#example-use-case)
     - [From Registration to Deletion](#from-registration-to-deletion)
 - [Monitor Status](#monitor-status)
+  - [Slow limit](#slow-limit)
 - [Mocks](#mocks)
 - [Pauses](#pauses)
 - [Providers](#providers)
@@ -309,8 +310,7 @@ Errors return a code, a message and, for validation errors, the message of each 
   - `color`: Color of the monitor in the dashboard charts (optional). Empty means automatic: the first monitors without a color get blue, aqua, violet and magenta, in registration order, and the next ones get gray.
     - Type: `String`, `#RRGGBB`
     - **Example**: `#338ced`
-  - `slow_after_ms`: Response time in milliseconds above which the monitor is `degraded` (optional). `0` or omitted uses the default of `1500`. Ignored for `dns`.
-  - `provider`: Where the site is hosted, up to 60 characters (optional). Wins over the `detected_provider` found by the checks. See [Providers](#providers).
+  - `slow_after_ms`: Response time in milliseconds above which the monitor is `degraded` (optional). `0` or omitted uses the limit drawn from the history of the monitor, see [Slow limit](#slow-limit). Ignored for `dns`.
     - Type: `Integer`, from `100` to `9999`
     - **Example**: `1000`
 
@@ -474,10 +474,14 @@ Each `http` and `api` check also stores `timings`, in milliseconds and summed ov
 | Status | Color on the dashboard | Meaning |
 | ------ | ---------------------- | ------- |
 | `online` | Green | Answered with a status code below `400`, the domain resolved, every ping came back or the port accepted the connection |
-| `degraded` | Orange | Answered with a status code below `400`, but took more than the slow limit of the monitor (`slow_after_ms`, 1500 ms by default) |
+| `degraded` | Orange | Answered with a status code below `400`, but took more than the [slow limit](#slow-limit) of the monitor |
 | `offline` | Red | Answered with `400` or above, timed out, refused the connection, failed TLS or the domain was not found |
 | `unknown` | Gray | Not checked yet |
 | `maintenance` | Gray, hatched | In a maintenance window: not checked. `measured_status` keeps the status of the last check before it |
+
+### Slow limit
+
+The slow limit is the `slow_after_ms` of the monitor when it has one. Without it, the limit comes from the history: once an hour the scheduler reads the median response time of each monitor over the last 7 days, without offline checks and maintenance, and saves it as `normal_ms`. The limit, saved as `auto_slow_after_ms`, is 3 times the normal time and at least 300 ms above it, never above 1500 ms. A site that answers in 25 ms turns `degraded` above 325 ms, and one that answers in 190 ms above 570 ms. A monitor with fewer than 60 checks in those 7 days uses the default of 1500 ms.
 
 | Field | Description |
 | ----- | ----------- |
@@ -524,9 +528,11 @@ Pauses open no incident and do not count in the uptime. They come with every che
 
 ## Providers
 
-Each `http` and `api` check also tells where the answer came from, saved in the monitor's `detected_provider`. It reads the response headers first (for example `platform: hostinger` or `server: hcdn` for Hostinger, `cf-ray` for Cloudflare, `x-goog-*` or `via: 1.1 google` for Google Cloud, and Vercel, Netlify, GitHub Pages, Fly.io, Render, Railway, AWS, Azure, Fastly and Akamai), then the reverse DNS name of the server's IP (for example `*.googleusercontent.com`, `*.amazonaws.com` or `*.hstgr.cloud`), looked up once per IP. A CDN in front of a site is named instead of its origin, since it is what the visitors reach.
+There is nothing to fill in: TrackerBit finds where each site is on its own, and the providers tell the [slow together](#monitor-status) rule apart from slowness of a single provider.
 
-The user can also write `provider` when creating or editing a monitor, up to 60 characters, for a site whose provider cannot be detected or to name the hosting behind a CDN. It wins over `detected_provider`. The provider is shown on the Monitores page and tells the [slow together](#monitor-status) rule apart from slowness of a single provider.
+Each `http` and `api` check also tells where the answer came from, saved in the monitor's `detected_provider`. It reads the response headers first (for example `platform: hostinger` or `server: hcdn` for Hostinger, `cf-ray` for Cloudflare, `x-goog-*` or `via: 1.1 google` for Google Cloud, and Vercel, Netlify, GitHub Pages, Fly.io, Render, Railway, AWS, Azure, Fastly and Akamai), then the reverse DNS name of the server's IP (for example `*.googleusercontent.com`, `*.amazonaws.com` or `*.hstgr.cloud`), looked up once per IP. A CDN in front of a site is named instead of its origin, since it is what the visitors reach and it hides the origin.
+
+Every check also saves in `dns_provider` who answers the DNS of the monitor's domain, read from its name servers (for example `*.dns-parking.com` for Hostinger, `*.ns.cloudflare.com` for Cloudflare, `*.awsdns-*` for AWS and `*.dns.br` for Registro.br). A subdomain without name servers of its own uses those of the domain above it, as `app.movtec.com.br` uses those of `movtec.com.br`. Unknown name servers are shown by their own domain. Looked up again every 6 hours. A site can be hosted in one place and have its DNS in another, and if the DNS fails the site is out even with the hosting up.
 
 ## Maintenance
 
