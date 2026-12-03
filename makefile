@@ -52,4 +52,14 @@ frontend:
 web-build:
 	cd frontend && npm ci && npm run build
 
-.PHONY: run stop restart logs databases kill-server api build check mongo-shell frontend web-build
+mock-server:
+	go run ./cmd/mockserver
+
+seed: databases
+	go run ./cmd/seed
+
+api-mock: databases kill-server
+	@$(COMPOSE) stop api >/dev/null 2>&1 || true
+	MONGODB_DATABASE=trackerbit_mock CHECK_INTERVAL=off go run .
+
+.PHONY: run stop restart logs databases kill-server api build check mongo-shell frontend web-build mock-server seed api-mock
