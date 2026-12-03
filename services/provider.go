@@ -4,9 +4,12 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/id0ubl3g/tracker-bit-gin-api/models"
 )
 
 const reverseLookupTimeout = 2 * time.Second
@@ -140,4 +143,136 @@ func hostIP(addr string) string {
 		return ""
 	}
 	return host
+}
+
+const (
+	nameServerTTL     = 6 * time.Hour
+	nameServerTimeout = 2 * time.Second
+)
+
+// nameServerSigns tell who answers the DNS of a domain from its name
+// servers. Unknown ones are shown by the name servers' own domain.
+var nameServerSigns = []struct {
+	provider string
+	suffixes []string
+}{
+	{"Hostinger", []string{".dns-parking.com", ".hostinger.com", ".hostinger.com.br"}},
+	{"Cloudflare", []string{".ns.cloudflare.com"}},
+	{"Google Cloud", []string{".googledomains.com"}},
+	{"AWS", []string{".awsdns-"}},
+	{"Microsoft Azure", []string{".azure-dns.com", ".azure-dns.net", ".azure-dns.org", ".azure-dns.info"}},
+	{"Registro.br", []string{".dns.br"}},
+	{"GoDaddy", []string{".domaincontrol.com"}},
+	{"Vercel", []string{".vercel-dns.com"}},
+	{"Netlify", []string{".nsone.net"}},
+	{"DigitalOcean", []string{".digitalocean.com"}},
+	{"HostGator", []string{".hostgator.com", ".hostgator.com.br", ".websitewelcome.com"}},
+	{"Locaweb", []string{".locaweb.com.br"}},
+	{"KingHost", []string{".kinghost.net"}},
+	{"Wix", []string{".wixdns.net"}},
+	{"Squarespace", []string{".squarespacedns.com"}},
+}
+
+// providerFromNameServers names who answers the DNS of a domain, or "".
+func providerFromNameServers(hosts []string) string {
+	for _, sign := range nameServerSigns {
+		for _, host := range hosts {
+			name := "." + strings.ToLower(strings.TrimSuffix(host, "."))
+			for _, suffix := range sign.suffixes {
+				if strings.Contains(name, suffix) {
+					return sign.provider
+				}
+			}
+		}
+	}
+	if len(hosts) == 0 {
+		return ""
+	}
+	// The domain of the first name server, as in dns-parking.com.
+	labels := strings.Split(strings.ToLower(strings.TrimSuffix(hosts[0], ".")), ".")
+	if len(labels) < 2 {
+		return ""
+	}
+	return strings.Join(labels[len(labels)-2:], ".")
+}
+
+// nameServers finds and caches who answers the DNS of each host: the name
+// servers of the host itself or of the closest domain above it that has
+// them, as app.movtec.com.br uses those of movtec.com.br.
+type nameServers struct {
+	resolver *net.Resolver
+	mu       sync.Mutex
+	byHost   map[string]nameServerEntry
+}
+
+type nameServerEntry struct {
+	provider string
+	at       time.Time
+}
+
+func (n *nameServers) provider(ctx context.Context, host string) string {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if host == "" || net.ParseIP(host) != nil || !strings.Contains(host, ".") {
+		return ""
+	}
+	n.mu.Lock()
+	entry, ok := n.byHost[host]
+	n.mu.Unlock()
+	if ok && time.Since(entry.at) < nameServerTTL {
+		return entry.provider
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, nameServerTimeout)
+	defer cancel()
+	labels := strings.Split(host, ".")
+	found := ""
+	// Never down to the bare suffix (com.br, com): stop at two labels.
+	for i := 0; len(labels)-i >= 2 && found == ""; i++ {
+		records, err := n.resolver.LookupNS(ctx, strings.Join(labels[i:], "."))
+		if ctx.Err() != nil {
+			return entry.provider
+		}
+		if err != nil || len(records) == 0 {
+			continue
+		}
+		hosts := make([]string, 0, len(records))
+		for _, r := range records {
+			hosts = append(hosts, r.Host)
+		}
+		found = providerFromNameServers(hosts)
+	}
+	if found == "" {
+		// Keep what was known: a failed lookup says nothing new.
+		return entry.provider
+	}
+	n.mu.Lock()
+	if n.byHost == nil {
+		n.byHost = map[string]nameServerEntry{}
+	}
+	n.byHost[host] = nameServerEntry{provider: found, at: time.Now()}
+	n.mu.Unlock()
+	return found
+}
+
+// monitorHost is the host name a monitor depends on, without scheme, path or
+// port.
+func monitorHost(monitor models.Monitor) string {
+	address := strings.TrimSpace(monitor.URL)
+	switch monitor.Type {
+	case models.MonitorTypeDNS, models.MonitorTypePing:
+		return address
+	case models.MonitorTypePort:
+		if host, _, err := net.SplitHostPort(address); err == nil {
+			return host
+		}
+		return address
+	}
+	if !strings.Contains(address, "://") {
+		address = "https://" + address
+	}
+	parsed, err := url.Parse(address)
+	if err != nil {
+		return ""
+	}
+	return parsed.Hostname()
 }

@@ -323,6 +323,9 @@ func (s *MonitorService) probe(ctx context.Context, monitor *models.Monitor) Che
 	if result.Provider != "" {
 		monitor.DetectedProvider = result.Provider
 	}
+	if result.DNSProvider != "" {
+		monitor.DNSProvider = result.DNSProvider
+	}
 	monitor.LastChecked = &result.CheckedAt
 	return result
 }
@@ -380,6 +383,9 @@ func (s *MonitorService) ApplyResult(ctx context.Context, id string, result Chec
 	}
 	if result.Provider != "" {
 		set = append(set, bson.E{Key: "detected_provider", Value: result.Provider})
+	}
+	if result.DNSProvider != "" {
+		set = append(set, bson.E{Key: "dns_provider", Value: result.DNSProvider})
 	}
 	if result.FinalURL != "" {
 		set = append(set, bson.E{Key: "redirects_to", Value: result.FinalURL})

@@ -88,16 +88,18 @@ type Monitor struct {
 	Metric      ResponseMetric `json:"metric,omitempty" bson:"metric,omitempty"`
 	// Provider is where the site is hosted, as the user wrote it; it wins
 	// over DetectedProvider, which the checks read from the answer.
-	Provider         string        `json:"provider,omitempty" bson:"provider,omitempty"`
-	DetectedProvider string        `json:"detected_provider,omitempty" bson:"detected_provider,omitempty"`
-	Measures         *Measures     `json:"measures,omitempty" bson:"measures,omitempty"`
-	Status           MonitorStatus `json:"status" bson:"status"`
-	ResponseTime     int64         `json:"response_time" bson:"response_time"`
-	HasSSL           *bool         `json:"has_ssl,omitempty" bson:"has_ssl,omitempty"`
-	StatusCode       int           `json:"status_code,omitempty" bson:"status_code,omitempty"`
-	LastError        string        `json:"last_error,omitempty" bson:"last_error,omitempty"`
-	LastChecked      *time.Time    `json:"last_checked" bson:"last_checked"`
-	CreatedAt        time.Time     `json:"created_at" bson:"created_at"`
+	Provider         string `json:"provider,omitempty" bson:"provider,omitempty"`
+	DetectedProvider string `json:"detected_provider,omitempty" bson:"detected_provider,omitempty"`
+	// DNSProvider answers the DNS of the domain, read from its name servers.
+	DNSProvider  string        `json:"dns_provider,omitempty" bson:"dns_provider,omitempty"`
+	Measures     *Measures     `json:"measures,omitempty" bson:"measures,omitempty"`
+	Status       MonitorStatus `json:"status" bson:"status"`
+	ResponseTime int64         `json:"response_time" bson:"response_time"`
+	HasSSL       *bool         `json:"has_ssl,omitempty" bson:"has_ssl,omitempty"`
+	StatusCode   int           `json:"status_code,omitempty" bson:"status_code,omitempty"`
+	LastError    string        `json:"last_error,omitempty" bson:"last_error,omitempty"`
+	LastChecked  *time.Time    `json:"last_checked" bson:"last_checked"`
+	CreatedAt    time.Time     `json:"created_at" bson:"created_at"`
 
 	// Filled when the monitor is read: status becomes maintenance,
 	// and measured_status keeps what the last check found.

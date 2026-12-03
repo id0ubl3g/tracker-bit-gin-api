@@ -38,7 +38,9 @@ type CheckResult struct {
 	Retried        bool
 	FinalURL       string
 	// Provider is where the answer came from, when the checks can tell.
-	Provider     string
+	Provider string
+	// DNSProvider answers the DNS of the monitor's domain.
+	DNSProvider  string
 	CheckedAt    time.Time
 	hostNotFound bool
 }
@@ -47,6 +49,7 @@ type Checker struct {
 	client   *http.Client
 	resolver *net.Resolver
 	names    *reverseNames
+	dns      *nameServers
 }
 
 func NewChecker() *Checker {
@@ -65,10 +68,17 @@ func NewChecker() *Checker {
 		},
 		resolver: net.DefaultResolver,
 		names:    &reverseNames{resolver: net.DefaultResolver},
+		dns:      &nameServers{resolver: net.DefaultResolver},
 	}
 }
 
 func (c *Checker) Check(ctx context.Context, monitor models.Monitor) CheckResult {
+	result := c.checkType(ctx, monitor)
+	result.DNSProvider = c.dns.provider(ctx, monitorHost(monitor))
+	return result
+}
+
+func (c *Checker) checkType(ctx context.Context, monitor models.Monitor) CheckResult {
 	switch monitor.Type {
 	case models.MonitorTypeDNS:
 		return c.checkDNS(ctx, monitor.URL)
