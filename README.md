@@ -37,6 +37,9 @@
     - [From Registration to Deletion](#from-registration-to-deletion)
 - [Monitor Status](#monitor-status)
 - [Mocks](#mocks)
+- [Pauses](#pauses)
+- [Providers](#providers)
+- [Maintenance](#maintenance)
 - [Incidents](#incidents)
 - [Roadmap](#roadmap)
 - [License](#license)
@@ -70,6 +73,11 @@ This is the first stage of the project: the monitors can be registered, listed, 
 └── tracker-bit-gin-api/
   ├── .github/
   │   └── satellite-logo.png
+  ├── cmd/
+  │   ├── mockserver/
+  │   │   └── main.go
+  │   └── seed/
+  │       └── main.go
   ├── config/
   │   ├── config.go
   │   └── mongo.go
@@ -77,19 +85,27 @@ This is the first stage of the project: the monitors can be registered, listed, 
   │   ├── check_handler.go
   │   ├── health_handler.go
   │   ├── incident_handler.go
+  │   ├── maintenance_handler.go
   │   ├── monitor_handler.go
   │   └── response.go
   ├── models/
   │   ├── check.go
   │   ├── incident.go
-  │   └── monitor.go
+  │   ├── maintenance.go
+  │   ├── monitor.go
+  │   └── pause.go
   ├── routes/
   │   └── routes.go
   ├── services/
   │   ├── check_service.go
   │   ├── checker.go
+  │   ├── connectivity.go
   │   ├── incident_service.go
+  │   ├── maintenance_service.go
   │   ├── monitor_service.go
+  │   ├── pause_service.go
+  │   ├── probes.go
+  │   ├── provider.go
   │   ├── scheduler.go
   │   └── schema.go
   ├── .dockerignore
@@ -105,7 +121,7 @@ This is the first stage of the project: the monitors can be registered, listed, 
   └── README.md
 ```
 
-The dashboard is developed in React, TypeScript and Vite in the `frontend/` folder, which is kept out of this repository by `.gitignore`.
+The dashboard is developed in React, TypeScript and Vite in its own repository, [TrackerBit React](https://github.com/id0ubl3g/tracker-bit-react), cloned into the `frontend/` folder, which is kept out of this repository by `.gitignore`.
 
 ## Prerequisites
 
@@ -294,6 +310,7 @@ Errors return a code, a message and, for validation errors, the message of each 
     - Type: `String`, `#RRGGBB`
     - **Example**: `#338ced`
   - `slow_after_ms`: Response time in milliseconds above which the monitor is `degraded` (optional). `0` or omitted uses the default of `1500`. Ignored for `dns`.
+  - `provider`: Where the site is hosted, up to 60 characters (optional). Wins over the `detected_provider` found by the checks. See [Providers](#providers).
     - Type: `Integer`, from `100` to `9999`
     - **Example**: `1000`
 
@@ -309,7 +326,7 @@ curl -X POST "http://127.0.0.1:8080/api/monitors" \
 
 - **URL**: `/api/monitors/<id>`
 - **Method**: `PATCH`
-- **Description**: Edits a monitor. Send only the fields that change, with the same rules as the creation. When `url` or `type` changes, the monitor is checked again right away and the check is stored in the history; changing only `name`, `color` or `slow_after_ms` does not check it, and a new `slow_after_ms` applies from the next check. Send `"color": ""` to go back to the automatic color and `"slow_after_ms": 0` to go back to the default limit. Returns the updated monitor, `404` when it does not exist or `422` with the invalid fields.
+- **Description**: Edits a monitor. Send only the fields that change, with the same rules as the creation. When `url` or `type` changes, the monitor is checked again right away and the check is stored in the history; changing only `name`, `color` or `slow_after_ms` does not check it, and a new `slow_after_ms` applies from the next check. Send `"color": ""` to go back to the automatic color, `"slow_after_ms": 0` to go back to the default limit and `"provider": ""` to go back to the detected provider. Returns the updated monitor, `404` when it does not exist or `422` with the invalid fields.
 
 ###### Example Request Update Monitor
 
@@ -448,8 +465,8 @@ The periodic checks avoid recording a problem of the server running the API as a
 - **Confirmation**: a check that is `offline` or `degraded` is done again 2 seconds later and only the second result is stored, with `retried` as `true`. A lost packet or a single slow answer is not recorded.
 - **Spacing**: the checks of a round start 200 ms apart, so they do not compete for CPU and network at the same instant.
 - **Server control**: every round, the API times a connection to the hosts in `CONNECTIVITY_CHECK_HOSTS`. When none can be reached, the server is offline. When the fastest one takes three times its normal and at least 150 ms more, the server's network is slow.
-- **Slow together**: when at least 60% of the monitors, and at least 3, answer at twice their normal response time and at least 100 ms more in the same round, the common cause is the server.
-- In those cases the round is suspect: it is run again 5 seconds later and, when it is still suspect, discarded. Only HTTP errors are kept, since the site answered them. The monitors keep their previous status and the log shows `rodada descartada` with the reason. Many sites down at once while the server reaches the reference hosts is recorded, since it can be a real outage of a shared provider.
+- **Slow together**: when at least 60% of the monitors, and at least 3, answer at twice their normal response time and at least 40 ms more in the same round, and they are hosted by at least two different providers, the common cause is the server. The floor is low because it only counts when several sites slow down together: a site that answers in 25 ms and suddenly takes 120 ms, at the same time as sites on other providers, says more about the server than about the site. Slowness of several sites of the same provider is that provider's and is recorded. A monitor whose provider is unknown counts as a provider of its own.
+- In those cases the round is suspect: it is run again 5 seconds later and, when it is still suspect, discarded. Only HTTP errors are kept, since the site answered them. The monitors keep their previous status, the log shows `rodada descartada` with the reason and the time of the round is recorded as a [pause](#pauses) of the server network. Many sites down at once while the server reaches the reference hosts is recorded, since it can be a real outage of a shared provider.
 - The normal response time of each monitor is the median of its last 30 answers, loaded from the history when the API starts. It also learns from discarded rounds, so a lasting change becomes the new normal instead of every round being discarded.
 
 Each `http` and `api` check also stores `timings`, in milliseconds and summed over the redirects: `dns` (lookup), `connect` (TCP connection), `tls` (handshake) and `server` (from the request sent to the first byte of the answer). A high `server` comes from the site; high `dns`, `connect` or `tls` on every monitor at once come from the network of the API. A URL that redirects pays a second connection and handshake on every check. When the redirect only moves to another form of the same address (`http` to `https`, adding or removing `www`, same path and query), the final URL is saved when the monitor is registered or its URL is edited, so `youtube.com` is stored as `https://www.youtube.com/`. Any other redirect, such as to a login page, keeps the registered URL and reports the destination in the monitor's `redirects_to`, shown on the Monitores page with a button to use the final URL.
@@ -460,7 +477,7 @@ Each `http` and `api` check also stores `timings`, in milliseconds and summed ov
 | `degraded` | Orange | Answered with a status code below `400`, but took more than the slow limit of the monitor (`slow_after_ms`, 1500 ms by default) |
 | `offline` | Red | Answered with `400` or above, timed out, refused the connection, failed TLS or the domain was not found |
 | `unknown` | Gray | Not checked yet |
-| `maintenance` | Blue | In a maintenance window: not checked. `measured_status` keeps the status of the last check before it |
+| `maintenance` | Gray, hatched | In a maintenance window: not checked. `measured_status` keeps the status of the last check before it |
 
 | Field | Description |
 | ----- | ----------- |
@@ -493,6 +510,23 @@ Two tools help to see instability and incidents without waiting for a real site 
 With the API on Docker, register them as `http://host.docker.internal:9090/slow`. With `make api`, use `http://localhost:9090/slow`.
 
 **Seed** (`make seed`): erases the `trackerbit_mock` database and fills it with six monitors and seven days of checks, one per minute, covering a stable site, daily slowness at lunch time, flapping, incidents, a monitor with a 800 ms limit and a DNS failure, then rebuilds their incidents. It refuses any database whose name does not contain `mock`, so it never touches the real data. `go run ./cmd/seed -days 30` changes the period. Run `make api-mock` to start the API on that database with the periodic checks off, since the mock addresses do not exist.
+
+## Pauses
+
+A **pause** is a period in which TrackerBit itself did not check, so a gap in the history is never read as a site going down:
+
+| Reason | When |
+| ------ | ---- |
+| `network` | A round was discarded because the server could not reach the reference hosts, its network was slow, or several sites on different providers were slow together. Discarded rounds in a row become one pause, with the number of `rounds` and the last reason in `detail` |
+| `stopped` | TrackerBit was not running. Every round marks the time it ended in the `scheduler` collection, even with nothing to check, and when the checks start again the time since one interval after the last round is recorded. A restart shorter than two intervals is not recorded |
+
+Pauses open no incident and do not count in the uptime. They come with every check history in `pauses`, and the dashboard draws them as a hatched band, in another tone than maintenance, with the reason on hover. They are kept for 180 days, like the checks.
+
+## Providers
+
+Each `http` and `api` check also tells where the answer came from, saved in the monitor's `detected_provider`. It reads the response headers first (for example `platform: hostinger` or `server: hcdn` for Hostinger, `cf-ray` for Cloudflare, `x-goog-*` or `via: 1.1 google` for Google Cloud, and Vercel, Netlify, GitHub Pages, Fly.io, Render, Railway, AWS, Azure, Fastly and Akamai), then the reverse DNS name of the server's IP (for example `*.googleusercontent.com`, `*.amazonaws.com` or `*.hstgr.cloud`), looked up once per IP. A CDN in front of a site is named instead of its origin, since it is what the visitors reach.
+
+The user can also write `provider` when creating or editing a monitor, up to 60 characters, for a site whose provider cannot be detected or to name the hosting behind a CDN. It wins over `detected_provider`. The provider is shown on the Monitores page and tells the [slow together](#monitor-status) rule apart from slowness of a single provider.
 
 ## Maintenance
 
