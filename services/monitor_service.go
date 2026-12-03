@@ -296,6 +296,7 @@ func (s *MonitorService) probe(ctx context.Context, monitor *models.Monitor) Che
 	var result CheckResult
 	if monitor.Type.IsWeb() && !hasScheme(monitor.URL) {
 		monitor.URL, result = s.checker.DetectScheme(ctx, *monitor)
+		result.DNSProvider = s.checker.dns.provider(ctx, monitorHost(*monitor))
 	} else {
 		result = s.checker.Check(ctx, *monitor)
 	}
