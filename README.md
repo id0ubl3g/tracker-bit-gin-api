@@ -36,6 +36,7 @@
   - [Example Use Case](#example-use-case)
     - [From Registration to Deletion](#from-registration-to-deletion)
 - [Monitor Status](#monitor-status)
+- [Mocks](#mocks)
 - [Incidents](#incidents)
 - [Roadmap](#roadmap)
 - [License](#license)
@@ -160,6 +161,7 @@ cp .env.example .env
 | `GIN_MODE` | Gin mode, `debug` or `release` |
 | `CORS_ALLOWED_ORIGINS` | Comma-separated origins allowed to call the API, `http://localhost:5173` by default |
 | `CHECK_INTERVAL` | Interval between the periodic checks as a Go duration (`30s`, `1m`, `5m`), `1m` by default and at least `10s`. `off` turns the periodic checks off |
+| `CONNECTIVITY_CHECK_HOSTS` | Comma-separated reference hosts used to confirm the server itself is online, `cloudflare.com,google.com,amazon.com` by default. `off` turns this confirmation off |
 | `MONGODB_URI` | MongoDB connection used by `make api`, `mongodb://localhost:27017` by default |
 | `MONGODB_DATABASE` | Database name, `trackerbit` by default |
 | `REDIS_URL` | Redis connection used by `make api`, reserved for the dispatcher and the queues |
@@ -206,13 +208,17 @@ To erase every monitor and start from an empty database, run `docker compose dow
 | Method   | Endpoint             | Description                                          |
 | -------- | -------------------- | ---------------------------------------------------- |
 | `GET`    | `/api/health`        | Returns the API health status and the MongoDB connection. |
-| `GET`    | `/api/monitors`      | Lists the monitors, newest first.                    |
+| `GET`    | `/api/monitors`      | Lists the monitors in the saved order.               |
 | `POST`   | `/api/monitors`      | Creates a monitor.                                   |
+| `PUT`    | `/api/monitors/order` | Saves the order of the monitors.                    |
 | `GET`    | `/api/monitors/<id>` | Returns a monitor.                                   |
-| `PATCH`  | `/api/monitors/<id>` | Edits the name, URL, type or color of a monitor.     |
+| `PATCH`  | `/api/monitors/<id>` | Edits the name, URL, type, color or slow limit of a monitor. |
 | `DELETE` | `/api/monitors/<id>` | Deletes a monitor and its checks.                    |
 | `GET`    | `/api/checks`        | Lists the checks of a period, optionally of one monitor. |
 | `GET`    | `/api/incidents`     | Lists the incidents of a period, optionally of one monitor or state. |
+| `GET`    | `/api/maintenances`  | Lists maintenance windows, optionally by `state` (`scheduled`, `active`, `finished`) and `monitor_id`. |
+| `POST`   | `/api/maintenances`  | Starts or schedules a maintenance window. |
+| `POST`   | `/api/maintenances/<id>/end` | Ends an active window now, or cancels a scheduled one. |
 
 Authentication is not implemented yet, so every endpoint is public.
 
@@ -278,12 +284,18 @@ Errors return a code, a message and, for validation errors, the message of each 
   - `url`: Target of the monitor (required).
     - Type: `String`, up to 2048 characters. For `http` and `api`, a URL with `http://` or `https://`, or only the address, such as `cloudlygame.com.br` or `api.cloudlygame.com.br/health`. Without the scheme, the API tries `https://` and falls back to `http://` when HTTPS does not answer, saving the URL that worked. For `dns`, only the hostname is stored, so `https://App.Example.com/path` is saved as `app.example.com`
     - **Example**: `cloudlygame.com.br`
-  - `type`: Monitor type (optional, `auto` by default), shown on the dashboard as **Site**, **API** or **DNS**. With `auto`, a response with a JSON or XML `Content-Type` becomes `api` and any other response, or no response, becomes `http`. `dns` is never detected automatically, so a website that is down is not monitored as a domain that resolves.
-    - Type: `String`, `auto`, `http`, `api` or `dns`
+  - `type`: Monitor type (optional, `auto` by default), shown on the dashboard as **Site**, **API**, **DNS**, **Ping** or **Porta**. With `auto`, a response with a JSON or XML `Content-Type` becomes `api` and any other response, or no response, becomes `http`. `dns` is never detected automatically, so a website that is down is not monitored as a domain that resolves.
+    - Type: `String`, `auto`, `http`, `api`, `dns`, `ping` or `port`. For `ping`, `url` is a hostname or IPv4 address. For `port`, it is `host:port`, such as `db.example.com:5432`
     - **Example**: `http`
+  - `metric`: Main number of an `http` or `api` monitor (optional, `server` by default): its `response_time`, the time on the charts and the one compared with `slow_after_ms`. Ignored for the other types.
+    - Type: `String`, `server` (from the request sent to the first byte of the answer, what a visitor feels browsing the site) or `latency` (the TCP connection time, the network latency, like a ping). The API also accepts `first_visit` (the whole request from scratch: DNS, connection, TLS and server), which the dashboard does not offer
+    - **Example**: `server`
   - `color`: Color of the monitor in the dashboard charts (optional). Empty means automatic: the first monitors without a color get blue, aqua, violet and magenta, in registration order, and the next ones get gray.
     - Type: `String`, `#RRGGBB`
     - **Example**: `#338ced`
+  - `slow_after_ms`: Response time in milliseconds above which the monitor is `degraded` (optional). `0` or omitted uses the default of `1500`. Ignored for `dns`.
+    - Type: `Integer`, from `100` to `9999`
+    - **Example**: `1000`
 
 ###### Example Request Create Monitor
 
@@ -297,7 +309,7 @@ curl -X POST "http://127.0.0.1:8080/api/monitors" \
 
 - **URL**: `/api/monitors/<id>`
 - **Method**: `PATCH`
-- **Description**: Edits a monitor. Send only the fields that change, with the same rules as the creation. When `url` or `type` changes, the monitor is checked again right away and the check is stored in the history; changing only `name` or `color` does not check it. Send `"color": ""` to go back to the automatic color. Returns the updated monitor, `404` when it does not exist or `422` with the invalid fields.
+- **Description**: Edits a monitor. Send only the fields that change, with the same rules as the creation. When `url` or `type` changes, the monitor is checked again right away and the check is stored in the history; changing only `name`, `color` or `slow_after_ms` does not check it, and a new `slow_after_ms` applies from the next check. Send `"color": ""` to go back to the automatic color and `"slow_after_ms": 0` to go back to the default limit. Returns the updated monitor, `404` when it does not exist or `422` with the invalid fields.
 
 ###### Example Request Update Monitor
 
@@ -305,6 +317,20 @@ curl -X POST "http://127.0.0.1:8080/api/monitors" \
 curl -X PATCH "http://127.0.0.1:8080/api/monitors/{monitor_id}" \
 -H "Content-Type: application/json" \
 -d '{"name": "Cloudly Game Site", "color": "#9887ef"}'
+```
+
+#### Reorder Monitors Endpoint
+
+- **URL**: `/api/monitors/order`
+- **Method**: `PUT`
+- **Description**: Saves the order in which the monitors are listed, used by the dashboard. Send the ids of all the monitors, each one once, in the new order. New monitors go to the end. Returns the monitors in the new order, or `422` when the list is missing a monitor, repeats one or has an unknown id, which happens when the list in the client is outdated.
+
+###### Example Request Reorder Monitors
+
+```sh
+curl -X PUT "http://127.0.0.1:8080/api/monitors/order" \
+-H "Content-Type: application/json" \
+-d '{"ids": ["{monitor_id_1}", "{monitor_id_2}", "{monitor_id_3}"]}'
 ```
 
 #### Get Monitor Endpoint
@@ -372,7 +398,7 @@ curl "http://127.0.0.1:8080/api/checks?from=2026-11-29T00:00:00-03:00&to=2026-11
   - `state`: Only the open or only the resolved incidents (optional).
     - Type: `String`, `open` or `resolved`
 
-Each incident has `id`, `monitor_id`, `status` (`offline` or `degraded`), `started_at`, `ended_at` (`null` while it is open), `last_checked_at`, `checks` (how many checks it lasted), `error` and `last_error` (the first and the last failure reason, when there is one) and `min_response_time`, `max_response_time` and `total_response_time` in milliseconds, to show how slow a `degraded` incident was.
+Each incident has `id`, `monitor_id`, `status` (`offline` or `degraded`), `started_at`, `ended_at` (`null` while it is open), `last_checked_at`, `recovering_since` (set while a `degraded` incident is in its one hour recovery window, otherwise `null`), `checks` (how many slow or failed checks it had), `error` and `last_error` (the first and the last failure reason, when there is one) and `min_response_time`, `max_response_time` and `total_response_time` in milliseconds, to show how slow a `degraded` incident was.
 
 ###### Example Request Open Incidents
 
@@ -412,17 +438,34 @@ Each monitor is checked when it is registered and then once per `CHECK_INTERVAL`
 
 - `http` and `api`: a `GET` request to the URL with a 10 second timeout, following up to 10 redirects. The response time is measured until the response headers arrive. When the URL was registered without the scheme, `https://` is checked first and `http://` only when HTTPS does not answer, so the check can take up to 20 seconds.
 - `dns`: the domain is resolved, and the response time is the lookup time.
+- `ping`: three ICMP echo requests, 200 ms apart, each waiting up to 1.5 seconds, without privileges (a datagram ICMP socket, allowed by `net.ipv4.ping_group_range`, the default in Docker). The response time is the median round trip. No answer is `offline` and a lost packet is `degraded`. When the server cannot send ICMP, the check is `unknown` and opens no incident.
+- `port`: a TCP connection to `host:port`. The response time is the connection time.
+
+Every `http` and `api` check measures three numbers, stored in `measures` on the check and on the monitor, in milliseconds: `server` (the wait for the first byte of the page, without redirects), `first_visit` (the whole request with its redirects) and `latency` (the TCP connection). The monitor's `metric` chooses which one is its `response_time`. `ping` and `port` only have `latency`.
+
+The periodic checks avoid recording a problem of the server running the API as a problem of the sites:
+
+- **Confirmation**: a check that is `offline` or `degraded` is done again 2 seconds later and only the second result is stored, with `retried` as `true`. A lost packet or a single slow answer is not recorded.
+- **Spacing**: the checks of a round start 200 ms apart, so they do not compete for CPU and network at the same instant.
+- **Server control**: every round, the API times a connection to the hosts in `CONNECTIVITY_CHECK_HOSTS`. When none can be reached, the server is offline. When the fastest one takes three times its normal and at least 150 ms more, the server's network is slow.
+- **Slow together**: when at least 60% of the monitors, and at least 3, answer at twice their normal response time and at least 100 ms more in the same round, the common cause is the server.
+- In those cases the round is suspect: it is run again 5 seconds later and, when it is still suspect, discarded. Only HTTP errors are kept, since the site answered them. The monitors keep their previous status and the log shows `rodada descartada` with the reason. Many sites down at once while the server reaches the reference hosts is recorded, since it can be a real outage of a shared provider.
+- The normal response time of each monitor is the median of its last 30 answers, loaded from the history when the API starts. It also learns from discarded rounds, so a lasting change becomes the new normal instead of every round being discarded.
+
+Each `http` and `api` check also stores `timings`, in milliseconds and summed over the redirects: `dns` (lookup), `connect` (TCP connection), `tls` (handshake) and `server` (from the request sent to the first byte of the answer). A high `server` comes from the site; high `dns`, `connect` or `tls` on every monitor at once come from the network of the API. A URL that redirects pays a second connection and handshake on every check. When the redirect only moves to another form of the same address (`http` to `https`, adding or removing `www`, same path and query), the final URL is saved when the monitor is registered or its URL is edited, so `youtube.com` is stored as `https://www.youtube.com/`. Any other redirect, such as to a login page, keeps the registered URL and reports the destination in the monitor's `redirects_to`, shown on the Monitores page with a button to use the final URL.
 
 | Status | Color on the dashboard | Meaning |
 | ------ | ---------------------- | ------- |
-| `online` | Green | Answered with a status code below `400`, or the domain resolved |
-| `degraded` | Orange | Answered with a status code below `400`, but took more than 3 seconds |
+| `online` | Green | Answered with a status code below `400`, the domain resolved, every ping came back or the port accepted the connection |
+| `degraded` | Orange | Answered with a status code below `400`, but took more than the slow limit of the monitor (`slow_after_ms`, 1500 ms by default) |
 | `offline` | Red | Answered with `400` or above, timed out, refused the connection, failed TLS or the domain was not found |
 | `unknown` | Gray | Not checked yet |
+| `maintenance` | Blue | In a maintenance window: not checked. `measured_status` keeps the status of the last check before it |
 
 | Field | Description |
 | ----- | ----------- |
-| `response_time` | Duration of the check in milliseconds |
+| `response_time` | The main number in milliseconds: the `metric` of an `http` or `api` monitor (`server` by default), the lookup time for `dns`, the median round trip for `ping` and the connection time for `port` |
+| `measures` | `server`, `first_visit` and `latency` of the last check, in milliseconds. Omitted for `dns` |
 | `has_ssl` | `true` when the site answered over HTTPS, including `http://` URLs that redirect to `https://`. `false` when it answered only over HTTP, shown as **Sem SSL** on the dashboard. The monitor stays `online`. Omitted for `dns` and when there was no response |
 | `status_code` | HTTP status code of the response, omitted for `dns` and when there was no response |
 | `last_error` | Reason of the `offline` or `degraded` status, for example `HTTP 404 Not Found`, `Domínio não encontrado`, `Conexão recusada` or `Tempo limite excedido (10s)`. Omitted when the check succeeded |
@@ -430,15 +473,51 @@ Each monitor is checked when it is registered and then once per `CHECK_INTERVAL`
 
 The dashboard shows the protocol next to each URL: **HTTPS**, or **HTTP · Sem SSL** when `has_ssl` is `false`. It calculates the overall availability from the monitors that were already checked, counting `online` and `degraded` as available.
 
+## Mocks
+
+Two tools help to see instability and incidents without waiting for a real site to fail.
+
+**Mock server** (`make mock-server`, port `9090`, or `MOCK_PORT`): endpoints with a known behavior to register as monitors, so the real checks, incidents and dashboard run on them.
+
+| Endpoint | Behavior | Shows |
+| -------- | -------- | ----- |
+| `/ok` | `200` right away | `online` |
+| `/slow` | `200` after 4 seconds | `degraded` all the time |
+| `/flaky` | slow 30% of the time | short instability that keeps flapping |
+| `/cycle` | slow 5 minutes out of every 15 | instability that starts and stabilizes |
+| `/down` | `500` | an incident |
+| `/timeout` | hangs for 15 seconds | `Tempo limite excedido (10s)` |
+| `/latency?ms=N` | `200` after `N` milliseconds | a monitor's own `slow_after_ms` |
+| `/status/<code>` | that status code | any HTTP error |
+
+With the API on Docker, register them as `http://host.docker.internal:9090/slow`. With `make api`, use `http://localhost:9090/slow`.
+
+**Seed** (`make seed`): erases the `trackerbit_mock` database and fills it with six monitors and seven days of checks, one per minute, covering a stable site, daily slowness at lunch time, flapping, incidents, a monitor with a 800 ms limit and a DNS failure, then rebuilds their incidents. It refuses any database whose name does not contain `mock`, so it never touches the real data. `go run ./cmd/seed -days 30` changes the period. Run `make api-mock` to start the API on that database with the periodic checks off, since the mock addresses do not exist.
+
+## Maintenance
+
+A **maintenance window** is for planned work, such as a migration. During it, the monitor is not checked at all: nothing is recorded, no incident or instability opens, and an incident that was open closes at the start of the window. The charts show the window as a hatched band, and the API shows the monitor with `status: "maintenance"`, keeping the status of its last check in `measured_status`. The first round after the window checks it again, and a problem that is still there opens an incident as usual. Checks stored with `status: "maintenance"` by an older version still count for nothing.
+
+`POST /api/maintenances` takes:
+
+- `monitor_ids`: the monitors in the window, at least one.
+- `starts_at`: RFC 3339 start (optional). Empty or past means now. Up to 90 days ahead.
+- `duration_minutes` or `ends_at`: the end. With neither, the window lasts until it is ended. A window with an end lasts at most 7 days.
+- `reason`: optional, up to 200 characters.
+
+A monitor read from the API carries its active window in `maintenance` and the next scheduled one in `next_maintenance`. Deleting a monitor takes it out of its windows. Finished windows are kept for 180 days, like the checks.
+
 ## Incidents
 
 Every stored check also updates the incidents of its monitor, whether it comes from the scheduler, from the registration or from an edit:
 
 - A check that is `offline` or `degraded` opens an incident when the monitor has none open, or adds itself to the open one when the status is the same.
-- A check with another status closes the open incident at the time of that check. When the monitor goes from `degraded` to `offline`, or the other way around, the incident is closed and a new one is opened, so each incident has a single status.
+- An `offline` incident is resolved by the first check that is not `offline`, at the time of that check.
+- A `degraded` incident is resolved only after one hour without slow checks. The first normal check sets `recovering_since` and the incident stays open, shown as **Estabilizando** on the dashboard. A new slow check within the hour clears `recovering_since` and continues the same incident, so a monitor that keeps flapping has one long incident instead of many short ones. Once a check arrives one hour or more after `recovering_since`, the incident is closed with `ended_at` at `recovering_since`, so the hour of stability does not count as instability.
+- When the monitor goes from `degraded` to `offline`, or the other way around, the incident is closed and a new one is opened, so each incident has a single status.
 - Resolved incidents are deleted automatically after 6 months by a TTL index on `ended_at`, and together with their monitor.
 
-On the first startup with this version, the API rebuilds the incidents from the stored check history and records it in the `migrations` collection, so it runs only once.
+On the first startup with this version, the API rebuilds the incidents from the stored check history with these rules and records it in the `migrations` collection (`incidents_from_checks_v2`), so it runs only once.
 
 ## Roadmap
 
