@@ -3,13 +3,30 @@ package models
 import "time"
 
 type Check struct {
-	ID           string        `json:"id" bson:"_id"`
-	MonitorID    string        `json:"monitor_id" bson:"monitor_id"`
-	Status       MonitorStatus `json:"status" bson:"status"`
-	ResponseTime int64         `json:"response_time" bson:"response_time"`
-	StatusCode   int           `json:"status_code,omitempty" bson:"status_code,omitempty"`
-	Error        string        `json:"error,omitempty" bson:"error,omitempty"`
-	CheckedAt    time.Time     `json:"checked_at" bson:"checked_at"`
+	ID        string        `json:"id" bson:"_id"`
+	MonitorID string        `json:"monitor_id" bson:"monitor_id"`
+	Status    MonitorStatus `json:"status" bson:"status"`
+	// MeasuredStatus is what a check in a maintenance window found; its
+	// status is maintenance.
+	MeasuredStatus MonitorStatus `json:"measured_status,omitempty" bson:"measured_status,omitempty"`
+	ResponseTime   int64         `json:"response_time" bson:"response_time"`
+	StatusCode     int           `json:"status_code,omitempty" bson:"status_code,omitempty"`
+	Error          string        `json:"error,omitempty" bson:"error,omitempty"`
+	Timings        *CheckTimings `json:"timings,omitempty" bson:"timings,omitempty"`
+	Measures       *Measures     `json:"measures,omitempty" bson:"measures,omitempty"`
+	Retried        bool          `json:"retried,omitempty" bson:"retried,omitempty"`
+	CheckedAt      time.Time     `json:"checked_at" bson:"checked_at"`
+}
+
+// CheckTimings splits the response time of an http or api check, in
+// milliseconds, summed over the redirects: dns is the lookup, connect the TCP
+// connection, tls the handshake and server the wait from the request sent to
+// the first byte of the response.
+type CheckTimings struct {
+	DNS     int64 `json:"dns" bson:"dns"`
+	Connect int64 `json:"connect" bson:"connect"`
+	TLS     int64 `json:"tls" bson:"tls"`
+	Server  int64 `json:"server" bson:"server"`
 }
 
 type CheckRange string

@@ -17,6 +17,7 @@ type Config struct {
 	RedisURL           string
 	CORSAllowedOrigins []string
 	CheckInterval      time.Duration
+	ConnectivityHosts  []string
 }
 
 func Load() Config {
@@ -30,6 +31,7 @@ func Load() Config {
 		RedisURL:           getEnv("REDIS_URL", "redis://localhost:6379"),
 		CORSAllowedOrigins: splitList(getEnv("CORS_ALLOWED_ORIGINS", "http://localhost:5173")),
 		CheckInterval:      getDuration("CHECK_INTERVAL", time.Minute),
+		ConnectivityHosts:  getList("CONNECTIVITY_CHECK_HOSTS", "cloudflare.com,google.com,amazon.com"),
 	}
 }
 
@@ -47,6 +49,14 @@ func getDuration(key string, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	return value
+}
+
+func getList(key, fallback string) []string {
+	raw := getEnv(key, fallback)
+	if strings.EqualFold(raw, "off") {
+		return nil
+	}
+	return splitList(raw)
 }
 
 func getEnv(key, fallback string) string {

@@ -9,7 +9,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
+	"sync"
 	"syscall"
 	"time"
 
@@ -18,21 +20,25 @@ import (
 
 const (
 	checkTimeout       = 10 * time.Second
-	slowResponseLimit  = 3 * time.Second
 	maxBodyDrainBytes  = 64 << 10
 	checkerUserAgent   = "TrackerBit/0.1"
 	maxRedirectsFollow = 10
 )
 
 type CheckResult struct {
-	Status       models.MonitorStatus
-	ResponseTime int64
-	StatusCode   int
-	HasSSL       *bool
-	ContentType  string
-	Error        string
-	CheckedAt    time.Time
-	hostNotFound bool
+	Status         models.MonitorStatus
+	MeasuredStatus models.MonitorStatus
+	ResponseTime   int64
+	StatusCode     int
+	HasSSL         *bool
+	ContentType    string
+	Error          string
+	Timings        *models.CheckTimings
+	Measures       *models.Measures
+	Retried        bool
+	FinalURL       string
+	CheckedAt      time.Time
+	hostNotFound   bool
 }
 
 type Checker struct {
@@ -59,32 +65,45 @@ func NewChecker() *Checker {
 }
 
 func (c *Checker) Check(ctx context.Context, monitor models.Monitor) CheckResult {
-	if monitor.Type == models.MonitorTypeDNS {
+	switch monitor.Type {
+	case models.MonitorTypeDNS:
 		return c.checkDNS(ctx, monitor.URL)
+	case models.MonitorTypePing:
+		return c.checkPing(ctx, monitor.URL, monitor.SlowAfter())
+	case models.MonitorTypePort:
+		return c.checkPort(ctx, monitor.URL, monitor.SlowAfter())
 	}
-	return c.checkHTTP(ctx, monitor.URL)
+	return c.checkHTTP(ctx, monitor.URL, monitor.SlowAfter(), monitor.ResponseMetric())
 }
 
-func (c *Checker) DetectScheme(ctx context.Context, address string) (string, CheckResult) {
-	secureURL := "https://" + address
-	secure := c.checkHTTP(ctx, secureURL)
+func (c *Checker) DetectScheme(ctx context.Context, monitor models.Monitor) (string, CheckResult) {
+	secureURL := "https://" + monitor.URL
+	secure := c.checkHTTP(ctx, secureURL, monitor.SlowAfter(), monitor.ResponseMetric())
 	if secure.responded() || secure.hostNotFound {
 		return secureURL, secure
 	}
 
-	plainURL := "http://" + address
-	plain := c.checkHTTP(ctx, plainURL)
+	plainURL := "http://" + monitor.URL
+	plain := c.checkHTTP(ctx, plainURL, monitor.SlowAfter(), monitor.ResponseMetric())
 	if plain.responded() {
 		return plainURL, plain
 	}
 	return secureURL, secure
 }
 
+// measured is the status the check found, also in a maintenance window.
+func (r CheckResult) measured() models.MonitorStatus {
+	if r.Status == models.MonitorStatusMaintenance {
+		return r.MeasuredStatus
+	}
+	return r.Status
+}
+
 func (r CheckResult) responded() bool {
 	return r.StatusCode != 0
 }
 
-func (c *Checker) checkHTTP(ctx context.Context, url string) CheckResult {
+func (c *Checker) checkHTTP(ctx context.Context, url string, slowAfter time.Duration, metric models.ResponseMetric) CheckResult {
 	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
 
@@ -93,6 +112,8 @@ func (c *Checker) checkHTTP(ctx context.Context, url string) CheckResult {
 		return offline(0, "URL inválida")
 	}
 	req.Header.Set("User-Agent", checkerUserAgent)
+	phases := &phaseTimer{}
+	req = req.WithContext(httptrace.WithClientTrace(ctx, phases.trace()))
 
 	start := time.Now()
 	resp, err := c.client.Do(req)
@@ -100,26 +121,33 @@ func (c *Checker) checkHTTP(ctx context.Context, url string) CheckResult {
 	if err != nil {
 		result := offline(elapsed, describeError(err))
 		result.hostNotFound = isHostNotFound(err)
+		result.Timings = phases.result()
 		return result
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxBodyDrainBytes))
 
+	measures := phases.measures(elapsed)
 	result := CheckResult{
 		Status:       models.MonitorStatusOnline,
-		ResponseTime: elapsed.Milliseconds(),
+		ResponseTime: measures.Pick(metric),
 		StatusCode:   resp.StatusCode,
 		HasSSL:       boolPtr(resp.Request.URL.Scheme == "https"),
 		ContentType:  resp.Header.Get("Content-Type"),
+		Timings:      phases.result(),
+		Measures:     measures,
 		CheckedAt:    time.Now().UTC().Truncate(time.Millisecond),
+	}
+	if final := resp.Request.URL.String(); final != url {
+		result.FinalURL = final
 	}
 	switch {
 	case resp.StatusCode >= 400:
 		result.Status = models.MonitorStatusOffline
 		result.Error = fmt.Sprintf("HTTP %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
-	case elapsed > slowResponseLimit:
+	case time.Duration(result.ResponseTime)*time.Millisecond > slowAfter:
 		result.Status = models.MonitorStatusDegraded
-		result.Error = fmt.Sprintf("Resposta lenta (acima de %s)", slowResponseLimit)
+		result.Error = fmt.Sprintf("Resposta lenta (acima de %d ms)", slowAfter.Milliseconds())
 	}
 	return result
 }
@@ -141,6 +169,86 @@ func (c *Checker) checkDNS(ctx context.Context, host string) CheckResult {
 		Status:       models.MonitorStatusOnline,
 		ResponseTime: elapsed.Milliseconds(),
 		CheckedAt:    time.Now().UTC().Truncate(time.Millisecond),
+	}
+}
+
+// phaseTimer adds up how long each phase of a request took, over every
+// redirect. Dials can run in parallel (IPv4 and IPv6), so it is locked.
+type phaseTimer struct {
+	mu                        sync.Mutex
+	dns, connect, tls, server time.Duration
+	lastConnect, lastServer   time.Duration
+	dnsStart, tlsStart, wrote time.Time
+	connectStarts             map[string]time.Time
+}
+
+func (p *phaseTimer) trace() *httptrace.ClientTrace {
+	lock := func(f func()) { p.mu.Lock(); f(); p.mu.Unlock() }
+	return &httptrace.ClientTrace{
+		DNSStart: func(httptrace.DNSStartInfo) { lock(func() { p.dnsStart = time.Now() }) },
+		DNSDone: func(httptrace.DNSDoneInfo) {
+			lock(func() {
+				if !p.dnsStart.IsZero() {
+					p.dns += time.Since(p.dnsStart)
+				}
+			})
+		},
+		ConnectStart: func(network, addr string) {
+			lock(func() {
+				if p.connectStarts == nil {
+					p.connectStarts = map[string]time.Time{}
+				}
+				p.connectStarts[network+addr] = time.Now()
+			})
+		},
+		ConnectDone: func(network, addr string, err error) {
+			lock(func() {
+				if start, ok := p.connectStarts[network+addr]; ok && err == nil {
+					p.lastConnect = time.Since(start)
+					p.connect += p.lastConnect
+				}
+			})
+		},
+		TLSHandshakeStart: func() { lock(func() { p.tlsStart = time.Now() }) },
+		TLSHandshakeDone: func(tls.ConnectionState, error) {
+			lock(func() {
+				if !p.tlsStart.IsZero() {
+					p.tls += time.Since(p.tlsStart)
+				}
+			})
+		},
+		WroteRequest: func(httptrace.WroteRequestInfo) { lock(func() { p.wrote = time.Now() }) },
+		GotFirstResponseByte: func() {
+			lock(func() {
+				if !p.wrote.IsZero() {
+					p.lastServer = time.Since(p.wrote)
+					p.server += p.lastServer
+				}
+			})
+		},
+	}
+}
+
+// measures takes the server and latency of the last hop, the page itself, and
+// the whole request with its redirects as the first visit.
+func (p *phaseTimer) measures(elapsed time.Duration) *models.Measures {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return &models.Measures{
+		Server:     p.lastServer.Milliseconds(),
+		FirstVisit: elapsed.Milliseconds(),
+		Latency:    p.lastConnect.Milliseconds(),
+	}
+}
+
+func (p *phaseTimer) result() *models.CheckTimings {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return &models.CheckTimings{
+		DNS:     p.dns.Milliseconds(),
+		Connect: p.connect.Milliseconds(),
+		TLS:     p.tls.Milliseconds(),
+		Server:  p.server.Milliseconds(),
 	}
 }
 

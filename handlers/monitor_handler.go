@@ -73,11 +73,29 @@ func (h *MonitorHandler) Update(c *gin.Context) {
 	respondData(c, http.StatusOK, monitor)
 }
 
+func (h *MonitorHandler) Reorder(c *gin.Context) {
+	var input models.ReorderMonitorsInput
+	if err := c.ShouldBindJSON(&input); err != nil {
+		RespondError(c, http.StatusBadRequest, "invalid_body", "Corpo da requisição inválido. Envie um JSON válido.", nil)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), requestTimeout)
+	defer cancel()
+
+	monitors, err := h.service.Reorder(ctx, input.IDs)
+	if err != nil {
+		h.handleError(c, err)
+		return
+	}
+	respondData(c, http.StatusOK, monitors)
+}
+
 func (h *MonitorHandler) Get(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), requestTimeout)
 	defer cancel()
 
-	monitor, err := h.service.GetByID(ctx, c.Param("id"))
+	monitor, err := h.service.Get(ctx, c.Param("id"))
 	if err != nil {
 		h.handleError(c, err)
 		return

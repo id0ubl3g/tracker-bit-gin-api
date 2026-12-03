@@ -49,7 +49,11 @@ func run() error {
 	checker := services.NewChecker()
 	incidentService := services.NewIncidentService(db)
 	checkService := services.NewCheckService(db, incidentService)
-	monitorService := services.NewMonitorService(db, checker, checkService)
+	maintenanceService := services.NewMaintenanceService(db)
+	if err := maintenanceService.EnsureSchema(connectCtx); err != nil {
+		return err
+	}
+	monitorService := services.NewMonitorService(db, checker, checkService, maintenanceService)
 	if err := monitorService.EnsureSchema(connectCtx); err != nil {
 		return err
 	}
@@ -77,6 +81,7 @@ func run() error {
 		handlers.NewMonitorHandler(monitorService),
 		handlers.NewCheckHandler(checkService),
 		handlers.NewIncidentHandler(incidentService),
+		handlers.NewMaintenanceHandler(maintenanceService),
 	)
 
 	server := &http.Server{
@@ -89,7 +94,8 @@ func run() error {
 	if cfg.CheckInterval > 0 {
 		go func() {
 			defer close(schedulerDone)
-			services.NewScheduler(monitorService, checker, checkService, cfg.CheckInterval).Run(ctx)
+			connectivity := services.NewConnectivityProbe(cfg.ConnectivityHosts)
+			services.NewScheduler(monitorService, checker, checkService, connectivity, cfg.CheckInterval).Run(ctx)
 		}()
 	} else {
 		log.Println("verificação periódica desativada (CHECK_INTERVAL=off)")

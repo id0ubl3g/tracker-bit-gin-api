@@ -9,6 +9,7 @@ type Incident struct {
 	StartedAt         time.Time     `json:"started_at" bson:"started_at"`
 	EndedAt           *time.Time    `json:"ended_at" bson:"ended_at,omitempty"`
 	LastCheckedAt     time.Time     `json:"last_checked_at" bson:"last_checked_at"`
+	RecoveringSince   *time.Time    `json:"recovering_since" bson:"recovering_since,omitempty"`
 	Checks            int           `json:"checks" bson:"checks"`
 	Error             string        `json:"error,omitempty" bson:"error,omitempty"`
 	LastError         string        `json:"last_error,omitempty" bson:"last_error,omitempty"`
@@ -32,6 +33,12 @@ type IncidentList struct {
 	Truncated bool       `json:"truncated"`
 	Incidents []Incident `json:"incidents"`
 }
+
+// InstabilityRecoveryWindow is how long a degraded incident must stay without
+// slow checks before it is resolved. It ends at the first normal check, so the
+// window does not count as instability. Offline incidents resolve on the first
+// online check.
+const InstabilityRecoveryWindow = time.Hour
 
 func IsIncidentStatus(status MonitorStatus) bool {
 	return status == MonitorStatusOffline || status == MonitorStatusDegraded

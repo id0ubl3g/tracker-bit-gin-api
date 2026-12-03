@@ -40,18 +40,44 @@ func (s *CheckService) EnsureSchema(ctx context.Context) error {
 
 func (s *CheckService) Record(ctx context.Context, monitorID string, result CheckResult) error {
 	check := models.Check{
-		ID:           checkIDPrefix + bson.NewObjectID().Hex(),
-		MonitorID:    monitorID,
-		Status:       result.Status,
-		ResponseTime: result.ResponseTime,
-		StatusCode:   result.StatusCode,
-		Error:        result.Error,
-		CheckedAt:    result.CheckedAt,
+		ID:             checkIDPrefix + bson.NewObjectID().Hex(),
+		MonitorID:      monitorID,
+		Status:         result.Status,
+		MeasuredStatus: result.MeasuredStatus,
+		ResponseTime:   result.ResponseTime,
+		StatusCode:     result.StatusCode,
+		Error:          result.Error,
+		Timings:        result.Timings,
+		Measures:       result.Measures,
+		Retried:        result.Retried,
+		CheckedAt:      result.CheckedAt,
 	}
 	if _, err := s.collection.InsertOne(ctx, check); err != nil {
 		return fmt.Errorf("registrar verificação: %w", err)
 	}
 	return s.incidents.Track(ctx, check)
+}
+
+// RecentResponseTimes returns the response times of the last checks of a
+// monitor that got an answer, oldest first.
+func (s *CheckService) RecentResponseTimes(ctx context.Context, monitorID string, limit int) ([]int64, error) {
+	cursor, err := s.collection.Find(ctx,
+		bson.D{{Key: "monitor_id", Value: monitorID}, {Key: "status", Value: bson.D{{Key: "$nin", Value: bson.A{models.MonitorStatusOffline, models.MonitorStatusMaintenance}}}}},
+		options.Find().SetSort(bson.D{{Key: "checked_at", Value: -1}}).SetLimit(int64(limit)).SetProjection(bson.D{{Key: "response_time", Value: 1}}))
+	if err != nil {
+		return nil, fmt.Errorf("buscar tempos de resposta: %w", err)
+	}
+	var rows []struct {
+		ResponseTime int64 `bson:"response_time"`
+	}
+	if err := cursor.All(ctx, &rows); err != nil {
+		return nil, fmt.Errorf("ler tempos de resposta: %w", err)
+	}
+	times := make([]int64, len(rows))
+	for i, r := range rows {
+		times[len(rows)-1-i] = r.ResponseTime
+	}
+	return times, nil
 }
 
 func (s *CheckService) History(ctx context.Context, rangeKey models.CheckRange, monitorID string) (*models.CheckHistory, error) {

@@ -7,6 +7,8 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -22,6 +24,7 @@ const (
 	monitorIDPrefix    = "monitor_"
 	maxNameLength      = 100
 	maxURLLength       = 2048
+	minSlowAfterMs     = 100
 )
 
 var (
@@ -38,24 +41,26 @@ func (e *ValidationError) Error() string {
 }
 
 type MonitorService struct {
-	db         *mongo.Database
-	collection *mongo.Collection
-	checker    *Checker
-	checks     *CheckService
+	db           *mongo.Database
+	collection   *mongo.Collection
+	checker      *Checker
+	checks       *CheckService
+	maintenances *MaintenanceService
 }
 
-func NewMonitorService(db *mongo.Database, checker *Checker, checks *CheckService) *MonitorService {
-	return &MonitorService{db: db, collection: db.Collection(MonitorsCollection), checker: checker, checks: checks}
+func NewMonitorService(db *mongo.Database, checker *Checker, checks *CheckService, maintenances *MaintenanceService) *MonitorService {
+	return &MonitorService{db: db, collection: db.Collection(MonitorsCollection), checker: checker, checks: checks, maintenances: maintenances}
 }
 
 func (s *MonitorService) EnsureSchema(ctx context.Context) error {
 	return ensureCollection(ctx, s.db, MonitorsCollection, []mongo.IndexModel{
 		{Keys: bson.D{{Key: "created_at", Value: -1}}, Options: options.Index().SetName("created_at_desc")},
+		{Keys: bson.D{{Key: "position", Value: 1}, {Key: "created_at", Value: -1}}, Options: options.Index().SetName("position_asc")},
 	})
 }
 
 func (s *MonitorService) List(ctx context.Context) ([]models.Monitor, error) {
-	cursor, err := s.collection.Find(ctx, bson.D{}, options.Find().SetSort(bson.D{{Key: "created_at", Value: -1}}))
+	cursor, err := s.collection.Find(ctx, bson.D{}, options.Find().SetSort(bson.D{{Key: "position", Value: 1}, {Key: "created_at", Value: -1}}))
 	if err != nil {
 		return nil, fmt.Errorf("buscar monitores: %w", err)
 	}
@@ -64,7 +69,44 @@ func (s *MonitorService) List(ctx context.Context) ([]models.Monitor, error) {
 	if err := cursor.All(ctx, &monitors); err != nil {
 		return nil, fmt.Errorf("ler monitores: %w", err)
 	}
+	if err := s.annotate(ctx, monitors); err != nil {
+		return nil, err
+	}
 	return monitors, nil
+}
+
+// annotate shows a monitor in a maintenance window with that status, keeping the status of its last check in measured_status.
+func (s *MonitorService) annotate(ctx context.Context, monitors []models.Monitor) error {
+	active, next, err := s.maintenances.Current(ctx)
+	if err != nil {
+		return err
+	}
+	for i := range monitors {
+		m := &monitors[i]
+		if window, ok := active[m.ID]; ok {
+			m.Maintenance = &window
+		}
+		if window, ok := next[m.ID]; ok {
+			m.NextMaintenance = &window
+		}
+		if m.Maintenance != nil {
+			m.MeasuredStatus, m.Status = m.Status, models.MonitorStatusMaintenance
+		}
+	}
+	return nil
+}
+
+// Get returns a monitor as the API shows it.
+func (s *MonitorService) Get(ctx context.Context, id string) (*models.Monitor, error) {
+	monitor, err := s.GetByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	list := []models.Monitor{*monitor}
+	if err := s.annotate(ctx, list); err != nil {
+		return nil, err
+	}
+	return &list[0], nil
 }
 
 func (s *MonitorService) Create(ctx context.Context, input models.CreateMonitorInput) (*models.Monitor, error) {
@@ -73,13 +115,20 @@ func (s *MonitorService) Create(ctx context.Context, input models.CreateMonitorI
 		return nil, err
 	}
 
+	position, err := s.nextPosition(ctx)
+	if err != nil {
+		return nil, err
+	}
 	monitor := &models.Monitor{
-		ID:        monitorIDPrefix + bson.NewObjectID().Hex(),
-		Name:      normalized.Name,
-		URL:       normalized.URL,
-		Type:      normalized.Type,
-		Color:     normalized.Color,
-		CreatedAt: time.Now().UTC().Truncate(time.Millisecond),
+		ID:          monitorIDPrefix + bson.NewObjectID().Hex(),
+		Name:        normalized.Name,
+		URL:         normalized.URL,
+		Type:        normalized.Type,
+		Color:       normalized.Color,
+		SlowAfterMs: normalized.SlowAfterMs,
+		Metric:      normalized.Metric,
+		Position:    position,
+		CreatedAt:   time.Now().UTC().Truncate(time.Millisecond),
 	}
 	result := s.probe(ctx, monitor)
 
@@ -92,13 +141,62 @@ func (s *MonitorService) Create(ctx context.Context, input models.CreateMonitorI
 	return monitor, nil
 }
 
+// nextPosition puts a new monitor after all the others.
+func (s *MonitorService) nextPosition(ctx context.Context) (int, error) {
+	var last models.Monitor
+	err := s.collection.FindOne(ctx, bson.D{}, options.FindOne().SetSort(bson.D{{Key: "position", Value: -1}}).SetProjection(bson.D{{Key: "position", Value: 1}})).Decode(&last)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("buscar posição dos monitores: %w", err)
+	}
+	return last.Position + 1, nil
+}
+
+// Reorder saves the order of the monitors. ids must list every monitor exactly
+// once, so a client with an outdated list cannot lose or duplicate positions.
+func (s *MonitorService) Reorder(ctx context.Context, ids []string) ([]models.Monitor, error) {
+	current, err := s.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	known := make(map[string]bool, len(current))
+	for _, m := range current {
+		known[m.ID] = true
+	}
+	seen := make(map[string]bool, len(ids))
+	valid := len(ids) == len(current)
+	for _, id := range ids {
+		if !known[id] || seen[id] {
+			valid = false
+			break
+		}
+		seen[id] = true
+	}
+	if !valid {
+		return nil, &ValidationError{Fields: map[string]string{"ids": "Envie todos os monitores, cada um uma vez. A lista pode estar desatualizada: recarregue e tente de novo."}}
+	}
+
+	writes := make([]mongo.WriteModel, len(ids))
+	for i, id := range ids {
+		writes[i] = mongo.NewUpdateOneModel().SetFilter(bson.D{{Key: "_id", Value: id}}).SetUpdate(bson.D{{Key: "$set", Value: bson.D{{Key: "position", Value: i}}}})
+	}
+	if len(writes) > 0 {
+		if _, err := s.collection.BulkWrite(ctx, writes); err != nil {
+			return nil, fmt.Errorf("ordenar monitores: %w", err)
+		}
+	}
+	return s.List(ctx)
+}
+
 func (s *MonitorService) Update(ctx context.Context, id string, input models.UpdateMonitorInput) (*models.Monitor, error) {
 	current, err := s.GetByID(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 
-	merged := models.CreateMonitorInput{Name: current.Name, URL: current.URL, Type: current.Type, Color: current.Color}
+	merged := models.CreateMonitorInput{Name: current.Name, URL: current.URL, Type: current.Type, Color: current.Color, SlowAfterMs: current.SlowAfterMs, Metric: current.Metric}
 	if input.Name != nil {
 		merged.Name = *input.Name
 	}
@@ -111,6 +209,12 @@ func (s *MonitorService) Update(ctx context.Context, id string, input models.Upd
 	if input.Color != nil {
 		merged.Color = *input.Color
 	}
+	if input.SlowAfterMs != nil {
+		merged.SlowAfterMs = *input.SlowAfterMs
+	}
+	if input.Metric != nil {
+		merged.Metric = *input.Metric
+	}
 	normalized, err := validateCreateInput(merged)
 	if err != nil {
 		return nil, err
@@ -119,6 +223,8 @@ func (s *MonitorService) Update(ctx context.Context, id string, input models.Upd
 	updated := *current
 	updated.Name = normalized.Name
 	updated.Color = normalized.Color
+	updated.SlowAfterMs = normalized.SlowAfterMs
+	updated.Metric = normalized.Metric
 	recheck := normalized.URL != current.URL || normalized.Type != current.Type
 	var result CheckResult
 	if recheck {
@@ -143,9 +249,13 @@ func (s *MonitorService) Update(ctx context.Context, id string, input models.Upd
 		empty bool
 	}{
 		{"color", updated.Color, updated.Color == ""},
+		{"slow_after_ms", updated.SlowAfterMs, updated.SlowAfterMs == 0},
 		{"status_code", updated.StatusCode, updated.StatusCode == 0},
 		{"last_error", updated.LastError, updated.LastError == ""},
 		{"has_ssl", updated.HasSSL, updated.HasSSL == nil},
+		{"redirects_to", updated.RedirectsTo, updated.RedirectsTo == ""},
+		{"metric", updated.Metric, updated.Metric == ""},
+		{"measures", updated.Measures, updated.Measures == nil},
 	}
 	for _, field := range optional {
 		if field.empty {
@@ -167,28 +277,41 @@ func (s *MonitorService) Update(ctx context.Context, id string, input models.Upd
 		return nil, ErrMonitorNotFound
 	}
 	if recheck {
+		active, _, err := s.maintenances.Current(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := active[id]; ok {
+			return s.Get(ctx, id)
+		}
 		if err := s.checks.Record(ctx, id, result); err != nil {
 			return nil, err
 		}
 	}
-	return &updated, nil
+	return s.Get(ctx, id)
 }
 
 func (s *MonitorService) probe(ctx context.Context, monitor *models.Monitor) CheckResult {
 	var result CheckResult
-	if monitor.Type != models.MonitorTypeDNS && !hasScheme(monitor.URL) {
-		monitor.URL, result = s.checker.DetectScheme(ctx, monitor.URL)
+	if monitor.Type.IsWeb() && !hasScheme(monitor.URL) {
+		monitor.URL, result = s.checker.DetectScheme(ctx, *monitor)
 	} else {
 		result = s.checker.Check(ctx, *monitor)
 	}
 	if monitor.Type == models.MonitorTypeAuto {
 		monitor.Type = detectType(result)
 	}
+	if result.FinalURL != "" && sameAddress(monitor.URL, result.FinalURL) {
+		monitor.URL = result.FinalURL
+		result.FinalURL = ""
+	}
+	monitor.RedirectsTo = result.FinalURL
 	monitor.HasSSL = result.HasSSL
 	monitor.Status = result.Status
 	monitor.ResponseTime = result.ResponseTime
 	monitor.StatusCode = result.StatusCode
 	monitor.LastError = result.Error
+	monitor.Measures = result.Measures
 	monitor.LastChecked = &result.CheckedAt
 	return result
 }
@@ -213,12 +336,15 @@ func (s *MonitorService) Delete(ctx context.Context, id string) error {
 	if result.DeletedCount == 0 {
 		return ErrMonitorNotFound
 	}
+	if err := s.maintenances.RemoveMonitor(ctx, id); err != nil {
+		return err
+	}
 	return s.checks.DeleteByMonitor(ctx, id)
 }
 
 func (s *MonitorService) ApplyResult(ctx context.Context, id string, result CheckResult) (bool, error) {
 	set := bson.D{
-		{Key: "status", Value: result.Status},
+		{Key: "status", Value: result.measured()},
 		{Key: "response_time", Value: result.ResponseTime},
 		{Key: "last_checked", Value: result.CheckedAt},
 	}
@@ -235,6 +361,16 @@ func (s *MonitorService) ApplyResult(ctx context.Context, id string, result Chec
 	}
 	if result.HasSSL != nil {
 		set = append(set, bson.E{Key: "has_ssl", Value: *result.HasSSL})
+	}
+	if result.Measures != nil {
+		set = append(set, bson.E{Key: "measures", Value: result.Measures})
+	} else {
+		unset = append(unset, bson.E{Key: "measures", Value: ""})
+	}
+	if result.FinalURL != "" {
+		set = append(set, bson.E{Key: "redirects_to", Value: result.FinalURL})
+	} else if result.responded() {
+		unset = append(unset, bson.E{Key: "redirects_to", Value: ""})
 	}
 
 	update := bson.D{{Key: "$set", Value: set}}
@@ -270,8 +406,22 @@ func validateCreateInput(input models.CreateMonitorInput) (models.CreateMonitorI
 		fields["color"] = "Use uma cor no formato #RRGGBB, ex.: #338ced."
 	}
 
+	if input.SlowAfterMs != 0 && (input.SlowAfterMs < minSlowAfterMs || input.SlowAfterMs >= checkTimeout.Milliseconds()) {
+		fields["slow_after_ms"] = fmt.Sprintf("Use um valor de %d a %d ms, ou deixe vazio para o padrão de %d ms.", minSlowAfterMs, checkTimeout.Milliseconds()-1, models.DefaultSlowAfter.Milliseconds())
+	}
+
 	if !input.Type.IsValid() && input.Type != models.MonitorTypeAuto {
-		fields["type"] = "Tipo inválido. Use auto, http, api ou dns."
+		fields["type"] = "Tipo inválido. Use auto, http, api, dns, ping ou port."
+	}
+
+	input.Metric = models.ResponseMetric(strings.ToLower(strings.TrimSpace(string(input.Metric))))
+	switch {
+	case !input.Type.IsWeb():
+		input.Metric = ""
+	case input.Metric == models.MetricServer:
+		input.Metric = ""
+	case input.Metric != "" && !slices.Contains(models.ResponseMetrics, input.Metric):
+		fields["metric"] = "Métrica inválida. Use server, first_visit ou latency."
 	}
 
 	switch {
@@ -279,6 +429,18 @@ func validateCreateInput(input models.CreateMonitorInput) (models.CreateMonitorI
 		fields["url"] = "A URL é obrigatória."
 	case len(input.URL) > maxURLLength:
 		fields["url"] = fmt.Sprintf("A URL deve ter no máximo %d caracteres.", maxURLLength)
+	case input.Type == models.MonitorTypePing:
+		host, ok := normalizeHostOrIP(input.URL)
+		if !ok {
+			fields["url"] = "Informe um host ou IP, ex.: servidor.exemplo.com ou 203.0.113.10."
+		}
+		input.URL = host
+	case input.Type == models.MonitorTypePort:
+		address, ok := normalizeHostPort(input.URL)
+		if !ok {
+			fields["url"] = "Informe host e porta, ex.: db.exemplo.com:5432 ou 203.0.113.10:22."
+		}
+		input.URL = address
 	case input.Type == models.MonitorTypeDNS:
 		host, ok := normalizeHostname(input.URL)
 		if !ok {
@@ -297,6 +459,57 @@ func validateCreateInput(input models.CreateMonitorInput) (models.CreateMonitorI
 		return input, &ValidationError{Fields: fields}
 	}
 	return input, nil
+}
+
+// sameAddress tells whether a redirect only moved to another form of the same
+// address: http to https, or adding or removing www, with the same path and
+// query. Such a final URL is saved in place of the registered one, so the check
+// does not pay a second connection on every round. Any other redirect, such as
+// to a login page, is only reported in redirects_to.
+func sameAddress(from, to string) bool {
+	a, errA := url.Parse(from)
+	b, errB := url.Parse(to)
+	if errA != nil || errB != nil {
+		return false
+	}
+	host := func(u *url.URL) string { return strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.") }
+	path := func(u *url.URL) string { return strings.TrimSuffix(u.EscapedPath(), "/") }
+	return host(a) == host(b) && path(a) == path(b) && a.RawQuery == b.RawQuery
+}
+
+// normalizeHostOrIP accepts a hostname, an IPv4 address or a URL, and keeps
+// only the host.
+func normalizeHostOrIP(raw string) (string, bool) {
+	host := raw
+	if hasScheme(raw) {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return "", false
+		}
+		host = u.Hostname()
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String(), ip.To4() != nil
+	}
+	return normalizeHostname(host)
+}
+
+// normalizeHostPort accepts host:port, with a hostname or an IPv4 address and
+// a port from 1 to 65535.
+func normalizeHostPort(raw string) (string, bool) {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(raw))
+	if err != nil {
+		return "", false
+	}
+	number, err := strconv.Atoi(port)
+	if err != nil || number < 1 || number > 65535 {
+		return "", false
+	}
+	normalized, ok := normalizeHostOrIP(host)
+	if !ok {
+		return "", false
+	}
+	return net.JoinHostPort(normalized, strconv.Itoa(number)), true
 }
 
 func hasScheme(raw string) bool {

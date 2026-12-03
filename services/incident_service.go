@@ -18,7 +18,7 @@ const (
 	migrationsCollection = "migrations"
 	incidentIDPrefix     = "incident_"
 	maxIncidentsPerPage  = 5000
-	incidentsBackfillKey = "incidents_from_checks"
+	incidentsBackfillKey = "incidents_from_checks_v2"
 	backfillBatchSize    = 500
 )
 
@@ -47,9 +47,21 @@ func (s *IncidentService) Track(ctx context.Context, check models.Check) error {
 		return fmt.Errorf("buscar incidente aberto: %w", err)
 	}
 
+	// A maintenance window closes what was open: what happens during it is
+	// expected, and a problem still there after it opens a new incident.
+	if check.Status == models.MonitorStatusMaintenance {
+		if hasOpen {
+			return s.close(ctx, open.ID, endOf(open, check.CheckedAt))
+		}
+		return nil
+	}
+
 	bad := models.IsIncidentStatus(check.Status)
+	if hasOpen && !bad && open.Status == models.MonitorStatusDegraded {
+		return s.recover(ctx, open, check.CheckedAt)
+	}
 	if hasOpen && (!bad || open.Status != check.Status) {
-		if err := s.close(ctx, open.ID, check.CheckedAt); err != nil {
+		if err := s.close(ctx, open.ID, endOf(open, check.CheckedAt)); err != nil {
 			return err
 		}
 		hasOpen = false
@@ -83,6 +95,49 @@ func newIncident(check models.Check) models.Incident {
 	}
 }
 
+// endOf is when an incident ends if it is closed by a check at the given time:
+// a degraded incident that was already recovering ended when it recovered.
+func endOf(incident models.Incident, at time.Time) time.Time {
+	if incident.RecoveringSince != nil {
+		return *incident.RecoveringSince
+	}
+	return at
+}
+
+// recover handles a normal check on an open degraded incident: the first one
+// starts the recovery window, and the incident closes once the window passes.
+func (s *IncidentService) recover(ctx context.Context, open models.Incident, at time.Time) error {
+	if open.RecoveringSince == nil {
+		if _, err := s.collection.UpdateByID(ctx, open.ID, bson.D{{Key: "$set", Value: bson.D{{Key: "recovering_since", Value: at}}}}); err != nil {
+			return fmt.Errorf("atualizar incidente %s: %w", open.ID, err)
+		}
+		return nil
+	}
+	if at.Sub(*open.RecoveringSince) < models.InstabilityRecoveryWindow {
+		return nil
+	}
+	return s.close(ctx, open.ID, *open.RecoveringSince)
+}
+
+// CloseForMaintenance closes the open incident of a monitor when a
+// maintenance window starts: nothing is checked during it, and a problem still
+// there after it opens a new incident.
+func (s *IncidentService) CloseForMaintenance(ctx context.Context, monitorID string, at time.Time) error {
+	var open models.Incident
+	err := s.collection.FindOne(ctx, bson.D{{Key: "monitor_id", Value: monitorID}, {Key: "ended_at", Value: nil}}).Decode(&open)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("buscar incidente aberto: %w", err)
+	}
+	end := endOf(open, at)
+	if end.Before(open.StartedAt) {
+		end = open.StartedAt
+	}
+	return s.close(ctx, open.ID, end)
+}
+
 func (s *IncidentService) close(ctx context.Context, id string, at time.Time) error {
 	if _, err := s.collection.UpdateByID(ctx, id, bson.D{{Key: "$set", Value: bson.D{{Key: "ended_at", Value: at}}}}); err != nil {
 		return fmt.Errorf("encerrar incidente %s: %w", id, err)
@@ -97,6 +152,7 @@ func (s *IncidentService) extend(ctx context.Context, id string, check models.Ch
 	}
 	update := bson.D{
 		{Key: "$set", Value: set},
+		{Key: "$unset", Value: bson.D{{Key: "recovering_since", Value: ""}}},
 		{Key: "$inc", Value: bson.D{{Key: "checks", Value: 1}, {Key: "total_response_time", Value: check.ResponseTime}}},
 		{Key: "$min", Value: bson.D{{Key: "min_response_time", Value: check.ResponseTime}}},
 		{Key: "$max", Value: bson.D{{Key: "max_response_time", Value: check.ResponseTime}}},
@@ -226,8 +282,25 @@ func (s *IncidentService) BackfillFromChecks(ctx context.Context) error {
 			}
 		}
 		bad := models.IsIncidentStatus(check.Status)
+		if current != nil && !bad && current.Status == models.MonitorStatusDegraded {
+			if current.RecoveringSince == nil {
+				at := check.CheckedAt
+				current.RecoveringSince = &at
+				continue
+			}
+			if check.CheckedAt.Sub(*current.RecoveringSince) < models.InstabilityRecoveryWindow {
+				continue
+			}
+			at := *current.RecoveringSince
+			current.RecoveringSince = nil
+			if err := finish(&at); err != nil {
+				return err
+			}
+			continue
+		}
 		if current != nil && (!bad || current.Status != check.Status) {
-			at := check.CheckedAt
+			at := endOf(*current, check.CheckedAt)
+			current.RecoveringSince = nil
 			if err := finish(&at); err != nil {
 				return err
 			}
@@ -241,6 +314,7 @@ func (s *IncidentService) BackfillFromChecks(ctx context.Context) error {
 			continue
 		}
 		current.Checks++
+		current.RecoveringSince = nil
 		current.LastCheckedAt = check.CheckedAt
 		current.TotalResponseTime += check.ResponseTime
 		current.MinResponseTime = min(current.MinResponseTime, check.ResponseTime)
