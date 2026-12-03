@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"time"
 
@@ -39,7 +40,32 @@ type mockMonitor struct {
 	kind      models.MonitorType
 	slowAfter int64
 	network   int64
-	behave    scenario
+	// host and dns are the providers the checks would find: where the site
+	// is hosted and who answers the DNS of its domain.
+	host   string
+	dns    string
+	behave scenario
+}
+
+// normalOf is the median response time of a monitor over its history, read
+// by replaying its scenario with the same random numbers as the seed.
+func normalOf(mock mockMonitor, seed uint64, from, now time.Time, paused []models.Pause) int64 {
+	rng := rand.New(rand.NewPCG(seed, 42))
+	var times []int64
+	for at := from; !at.After(now); at = at.Add(checkEvery) {
+		s := mock.behave(at, rng)
+		if mock.kind != models.MonitorTypeDNS && s.fail == "" {
+			rng.Int64N(6) // the network latency, drawn by the seed
+		}
+		if s.fail == "" && now.Sub(at) <= models.NormalWindow && !inPause(at, paused) {
+			times = append(times, s.ms)
+		}
+	}
+	if len(times) < models.MinNormalChecks {
+		return 0
+	}
+	slices.Sort(times)
+	return times[len(times)/2]
 }
 
 func main() {
@@ -73,8 +99,9 @@ func main() {
 	incidents := services.NewIncidentService(db)
 	checks := services.NewCheckService(db, incidents)
 	maintenances := services.NewMaintenanceService(db)
+	pauses := services.NewPauseService(db)
 	monitors := services.NewMonitorService(db, checker, checks, maintenances)
-	for _, ensure := range []func(context.Context) error{monitors.EnsureSchema, checks.EnsureSchema, incidents.EnsureSchema, maintenances.EnsureSchema} {
+	for _, ensure := range []func(context.Context) error{monitors.EnsureSchema, checks.EnsureSchema, incidents.EnsureSchema, maintenances.EnsureSchema, pauses.EnsureSchema} {
 		if err := ensure(ctx); err != nil {
 			log.Fatal(err)
 		}
@@ -82,16 +109,41 @@ func main() {
 
 	now := time.Now().UTC().Truncate(time.Minute)
 	from := now.Add(-time.Duration(*days) * 24 * time.Hour)
+	// TrackerBit stopped for 40 minutes, and its network failed for 6: no
+	// checks were stored in either.
+	paused := []models.Pause{
+		{ID: "pause_mock_stopped", Reason: models.PauseStopped, StartsAt: now.Add(-6 * time.Hour), EndsAt: now.Add(-5*time.Hour - 20*time.Minute)},
+		{ID: "pause_mock_network", Reason: models.PauseNetwork, Detail: "4 de 5 monitores lentos ao mesmo tempo, em 3 provedores", StartsAt: now.Add(-2 * time.Hour), EndsAt: now.Add(-2*time.Hour + 6*time.Minute), Rounds: 6},
+	}
+	for _, p := range paused {
+		if _, err := db.Collection(services.PausesCollection).InsertOne(ctx, p); err != nil {
+			log.Fatal(err)
+		}
+	}
 	total := 0
 	for i, mock := range mockMonitors(now) {
 		id := fmt.Sprintf("monitor_mock_%02d", i+1)
+		normal := normalOf(mock, uint64(i+1), from, now, paused)
+		auto := int64(0)
+		if normal > 0 {
+			auto = models.LearningSlowAfter(time.Duration(normal)*time.Millisecond, now.Sub(from)).Milliseconds()
+		}
 		rng := rand.New(rand.NewPCG(uint64(i+1), 42))
-		limit := models.Monitor{SlowAfterMs: mock.slowAfter}.SlowAfter().Milliseconds()
+		limit := models.Monitor{SlowAfterMs: mock.slowAfter, AutoSlowAfterMs: auto}.SlowAfter().Milliseconds()
+		// Whether each of the last checks was slow: as the scheduler, a slow
+		// check is degraded only when 3 of the last 5 were slow.
+		var runs []bool
 
 		var batch []any
 		var last models.Check
 		for at := from; !at.After(now); at = at.Add(checkEvery) {
 			s := mock.behave(at, rng)
+			if inPause(at, paused) {
+				if mock.kind != models.MonitorTypeDNS && s.fail == "" {
+					rng.Int64N(6) // keep the random numbers in step with normalOf
+				}
+				continue
+			}
 			check := models.Check{
 				ID:           fmt.Sprintf("check_%s_%d", id, at.Unix()),
 				MonitorID:    id,
@@ -105,8 +157,12 @@ func main() {
 			case s.fail != "":
 				check.Status = models.MonitorStatusOffline
 			case mock.kind != models.MonitorTypeDNS && s.ms > limit:
-				check.Status = models.MonitorStatusDegraded
-				check.Error = fmt.Sprintf("Resposta lenta (acima de %d ms)", limit)
+				if confirmed(&runs, true) {
+					check.Status = models.MonitorStatusDegraded
+					check.Error = fmt.Sprintf("Resposta lenta (acima de %d ms)", limit)
+				}
+			default:
+				confirmed(&runs, false)
 			}
 			if mock.kind != models.MonitorTypeDNS && check.StatusCode == 0 && check.Status != models.MonitorStatusOffline {
 				check.StatusCode = 200
@@ -136,19 +192,27 @@ func main() {
 		}
 
 		monitor := models.Monitor{
-			ID:           id,
-			Name:         mock.name,
-			URL:          mock.url,
-			Type:         mock.kind,
-			Position:     i,
-			SlowAfterMs:  mock.slowAfter,
-			Status:       last.Status,
-			ResponseTime: last.ResponseTime,
-			StatusCode:   last.StatusCode,
-			LastError:    last.Error,
-			LastChecked:  &last.CheckedAt,
-			Measures:     last.Measures,
-			CreatedAt:    from,
+			ID:               id,
+			Name:             mock.name,
+			URL:              mock.url,
+			Type:             mock.kind,
+			Position:         i,
+			SlowAfterMs:      mock.slowAfter,
+			NormalMs:         normal,
+			AutoSlowAfterMs:  auto,
+			DetectedProvider: mock.host,
+			DNSProvider:      mock.dns,
+			Status:           last.Status,
+			ResponseTime:     last.ResponseTime,
+			StatusCode:       last.StatusCode,
+			LastError:        last.Error,
+			LastChecked:      &last.CheckedAt,
+			Measures:         last.Measures,
+			CreatedAt:        from,
+		}
+		if normal > 0 && now.Sub(from) < models.LearningPeriod {
+			ends := from.Add(models.LearningPeriod)
+			monitor.LearningEndsAt = &ends
 		}
 		if mock.kind != models.MonitorTypeDNS {
 			secure := strings.HasPrefix(mock.url, "https://")
@@ -170,16 +234,42 @@ func main() {
 	log.Printf("para ver no dashboard, suba a API com MONGODB_DATABASE=%s e CHECK_INTERVAL=off", *database)
 }
 
+// inPause tells whether a moment falls in one of the pauses.
+func inPause(at time.Time, paused []models.Pause) bool {
+	for _, p := range paused {
+		if !at.Before(p.StartsAt) && at.Before(p.EndsAt) {
+			return true
+		}
+	}
+	return false
+}
+
+// confirmed records whether a check was slow and tells whether at least 3 of
+// the last 5 were.
+func confirmed(runs *[]bool, slow bool) bool {
+	*runs = append(*runs, slow)
+	if len(*runs) > 5 {
+		*runs = (*runs)[len(*runs)-5:]
+	}
+	count := 0
+	for _, r := range *runs {
+		if r {
+			count++
+		}
+	}
+	return slow && count >= 3
+}
+
 func mockMonitors(now time.Time) []mockMonitor {
 	return []mockMonitor{
 		{
-			name: "Mock · Estável", url: "https://estavel.mock.test", kind: models.MonitorTypeHTTP, network: 6,
+			name: "Mock · Estável", url: "https://estavel.mock.test", kind: models.MonitorTypeHTTP, network: 6, host: "Hostinger", dns: "Hostinger",
 			behave: func(at time.Time, rng *rand.Rand) sample {
 				return sample{ms: 80 + rng.Int64N(70)}
 			},
 		},
 		{
-			name: "Mock · Pico no almoço", url: "https://almoco.mock.test", kind: models.MonitorTypeHTTP, network: 14,
+			name: "Mock · Pico no almoço", url: "https://almoco.mock.test", kind: models.MonitorTypeHTTP, network: 14, host: "Google Cloud", dns: "Hostinger",
 			behave: func(at time.Time, rng *rand.Rand) sample {
 				if hour := at.Local().Hour(); hour == 12 && rng.Float64() < 0.6 {
 					return sample{ms: 3200 + rng.Int64N(2500)}
@@ -188,16 +278,21 @@ func mockMonitors(now time.Time) []mockMonitor {
 			},
 		},
 		{
-			name: "Mock · Oscilando", url: "https://oscilando.mock.test", kind: models.MonitorTypeHTTP, network: 22,
+			name: "Mock · Oscilando", url: "https://oscilando.mock.test", kind: models.MonitorTypeHTTP, network: 22, host: "Cloudflare", dns: "Cloudflare",
 			behave: func(at time.Time, rng *rand.Rand) sample {
+				// Lone peaks, shown on the charts only, and now and then a
+				// slow stretch of a quarter of an hour, which is instability.
+				if at.Unix()/60%480 < 15 && rng.Float64() < 0.7 {
+					return sample{ms: 1800 + rng.Int64N(1500)}
+				}
 				if rng.Float64() < 0.03 {
-					return sample{ms: 3500 + rng.Int64N(3000)}
+					return sample{ms: 1500 + rng.Int64N(1500)}
 				}
 				return sample{ms: 220 + rng.Int64N(160)}
 			},
 		},
 		{
-			name: "Mock · Com quedas", url: "https://quedas.mock.test", kind: models.MonitorTypeHTTP, network: 11,
+			name: "Mock · Com quedas", url: "https://quedas.mock.test", kind: models.MonitorTypeHTTP, network: 11, host: "AWS", dns: "AWS",
 			behave: func(at time.Time, rng *rand.Rand) sample {
 				switch ago := now.Sub(at); {
 				case ago >= 26*time.Hour && ago < 26*time.Hour+25*time.Minute:
@@ -211,7 +306,7 @@ func mockMonitors(now time.Time) []mockMonitor {
 			},
 		},
 		{
-			name: "Mock · Limite 800 ms", url: "https://limite.mock.test", kind: models.MonitorTypeAPI, slowAfter: 800, network: 9,
+			name: "Mock · Limite 800 ms", url: "https://limite.mock.test", kind: models.MonitorTypeAPI, slowAfter: 800, network: 9, host: "Vercel", dns: "Cloudflare",
 			behave: func(at time.Time, rng *rand.Rand) sample {
 				if rng.Float64() < 0.05 {
 					return sample{ms: 850 + rng.Int64N(700)}
@@ -220,7 +315,7 @@ func mockMonitors(now time.Time) []mockMonitor {
 			},
 		},
 		{
-			name: "Mock · DNS", url: "dns.mock.test", kind: models.MonitorTypeDNS,
+			name: "Mock · DNS", url: "dns.mock.test", kind: models.MonitorTypeDNS, dns: "Registro.br",
 			behave: func(at time.Time, rng *rand.Rand) sample {
 				if ago := now.Sub(at); ago >= 5*24*time.Hour && ago < 5*24*time.Hour+12*time.Minute {
 					return sample{ms: 40, fail: "Domínio não encontrado"}
