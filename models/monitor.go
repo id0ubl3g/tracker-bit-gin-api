@@ -86,9 +86,8 @@ type Monitor struct {
 	SlowAfterMs int64          `json:"slow_after_ms,omitempty" bson:"slow_after_ms,omitempty"`
 	RedirectsTo string         `json:"redirects_to,omitempty" bson:"redirects_to,omitempty"`
 	Metric      ResponseMetric `json:"metric,omitempty" bson:"metric,omitempty"`
-	// Provider is where the site is hosted, as the user wrote it; it wins
-	// over DetectedProvider, which the checks read from the answer.
-	Provider         string `json:"provider,omitempty" bson:"provider,omitempty"`
+	// DetectedProvider is where the site is hosted, read by the checks from
+	// the answer.
 	DetectedProvider string `json:"detected_provider,omitempty" bson:"detected_provider,omitempty"`
 	// DNSProvider answers the DNS of the domain, read from its name servers.
 	DNSProvider  string        `json:"dns_provider,omitempty" bson:"dns_provider,omitempty"`
@@ -115,7 +114,6 @@ type CreateMonitorInput struct {
 	Color       string         `json:"color"`
 	SlowAfterMs int64          `json:"slow_after_ms"`
 	Metric      ResponseMetric `json:"metric"`
-	Provider    string         `json:"provider"`
 }
 
 type ReorderMonitorsInput struct {
@@ -129,15 +127,10 @@ type UpdateMonitorInput struct {
 	Color       *string         `json:"color"`
 	SlowAfterMs *int64          `json:"slow_after_ms"`
 	Metric      *ResponseMetric `json:"metric"`
-	Provider    *string         `json:"provider"`
 }
 
-// HostedBy is the provider used to tell sites apart: the one the user wrote,
-// else the detected one, else "" when unknown.
+// HostedBy is the provider used to tell sites apart, or "" when unknown.
 func (m Monitor) HostedBy() string {
-	if m.Provider != "" {
-		return m.Provider
-	}
 	return m.DetectedProvider
 }
 
