@@ -130,6 +130,9 @@ func (s *MonitorService) Create(ctx context.Context, input models.CreateMonitorI
 		Position:    position,
 		CreatedAt:   time.Now().UTC().Truncate(time.Millisecond),
 	}
+	// A new monitor learns its normal response time for its first days.
+	learningEnds := monitor.CreatedAt.Add(models.LearningPeriod)
+	monitor.LearningEndsAt = &learningEnds
 	result := s.probe(ctx, monitor)
 
 	if _, err := s.collection.InsertOne(ctx, monitor); err != nil {
@@ -606,6 +609,7 @@ func (s *MonitorService) RefreshNormals(ctx context.Context, now time.Time) erro
 			set := bson.D{
 				{Key: "normal_ms", Value: normal.Median.Milliseconds()},
 				{Key: "auto_slow_after_ms", Value: models.LearningSlowAfter(normal.Median, history).Milliseconds()},
+				{Key: "learned_slow_after_ms", Value: models.AutoSlowAfter(normal.Median).Milliseconds()},
 			}
 			if history < models.LearningPeriod {
 				set = append(set, bson.E{Key: "learning_ends_at", Value: normal.First.Add(models.LearningPeriod)})
@@ -613,8 +617,15 @@ func (s *MonitorService) RefreshNormals(ctx context.Context, now time.Time) erro
 			} else {
 				update = bson.D{{Key: "$set", Value: set}, {Key: "$unset", Value: bson.D{{Key: "learning_ends_at", Value: ""}}}}
 			}
+		} else if ok && now.Sub(normal.First) < models.LearningPeriod {
+			// Too few checks for a normal time yet: still learning, on the
+			// default limit.
+			update = bson.D{
+				{Key: "$set", Value: bson.D{{Key: "learning_ends_at", Value: normal.First.Add(models.LearningPeriod)}}},
+				{Key: "$unset", Value: bson.D{{Key: "normal_ms", Value: ""}, {Key: "auto_slow_after_ms", Value: ""}, {Key: "learned_slow_after_ms", Value: ""}}},
+			}
 		} else {
-			update = bson.D{{Key: "$unset", Value: bson.D{{Key: "normal_ms", Value: ""}, {Key: "auto_slow_after_ms", Value: ""}, {Key: "learning_ends_at", Value: ""}}}}
+			update = bson.D{{Key: "$unset", Value: bson.D{{Key: "normal_ms", Value: ""}, {Key: "auto_slow_after_ms", Value: ""}, {Key: "learning_ends_at", Value: ""}, {Key: "learned_slow_after_ms", Value: ""}}}}
 		}
 		if _, err := s.collection.UpdateByID(ctx, m.ID, update); err != nil {
 			return fmt.Errorf("salvar tempo normal: %w", err)

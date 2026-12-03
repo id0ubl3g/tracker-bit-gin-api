@@ -98,15 +98,18 @@ type Monitor struct {
 	AutoSlowAfterMs int64 `json:"auto_slow_after_ms,omitempty" bson:"auto_slow_after_ms,omitempty"`
 	// LearningEndsAt is when the monitor will have LearningPeriod of history.
 	// Until then its automatic limit eases down from DefaultSlowAfter.
-	LearningEndsAt *time.Time    `json:"learning_ends_at,omitempty" bson:"learning_ends_at,omitempty"`
-	Measures       *Measures     `json:"measures,omitempty" bson:"measures,omitempty"`
-	Status         MonitorStatus `json:"status" bson:"status"`
-	ResponseTime   int64         `json:"response_time" bson:"response_time"`
-	HasSSL         *bool         `json:"has_ssl,omitempty" bson:"has_ssl,omitempty"`
-	StatusCode     int           `json:"status_code,omitempty" bson:"status_code,omitempty"`
-	LastError      string        `json:"last_error,omitempty" bson:"last_error,omitempty"`
-	LastChecked    *time.Time    `json:"last_checked" bson:"last_checked"`
-	CreatedAt      time.Time     `json:"created_at" bson:"created_at"`
+	LearningEndsAt *time.Time `json:"learning_ends_at,omitempty" bson:"learning_ends_at,omitempty"`
+	// LearnedSlowAfterMs is the automatic limit once learning ends, drawn
+	// from NormalMs alone.
+	LearnedSlowAfterMs int64         `json:"learned_slow_after_ms,omitempty" bson:"learned_slow_after_ms,omitempty"`
+	Measures           *Measures     `json:"measures,omitempty" bson:"measures,omitempty"`
+	Status             MonitorStatus `json:"status" bson:"status"`
+	ResponseTime       int64         `json:"response_time" bson:"response_time"`
+	HasSSL             *bool         `json:"has_ssl,omitempty" bson:"has_ssl,omitempty"`
+	StatusCode         int           `json:"status_code,omitempty" bson:"status_code,omitempty"`
+	LastError          string        `json:"last_error,omitempty" bson:"last_error,omitempty"`
+	LastChecked        *time.Time    `json:"last_checked" bson:"last_checked"`
+	CreatedAt          time.Time     `json:"created_at" bson:"created_at"`
 
 	// Filled when the monitor is read: status becomes maintenance,
 	// and measured_status keeps what the last check found.

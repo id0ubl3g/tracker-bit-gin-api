@@ -124,9 +124,10 @@ func main() {
 	for i, mock := range mockMonitors(now) {
 		id := fmt.Sprintf("monitor_mock_%02d", i+1)
 		normal := normalOf(mock, uint64(i+1), from, now, paused)
-		auto := int64(0)
+		auto, learned := int64(0), int64(0)
 		if normal > 0 {
 			auto = models.LearningSlowAfter(time.Duration(normal)*time.Millisecond, now.Sub(from)).Milliseconds()
+			learned = models.AutoSlowAfter(time.Duration(normal) * time.Millisecond).Milliseconds()
 		}
 		rng := rand.New(rand.NewPCG(uint64(i+1), 42))
 		limit := models.Monitor{SlowAfterMs: mock.slowAfter, AutoSlowAfterMs: auto}.SlowAfter().Milliseconds()
@@ -192,23 +193,24 @@ func main() {
 		}
 
 		monitor := models.Monitor{
-			ID:               id,
-			Name:             mock.name,
-			URL:              mock.url,
-			Type:             mock.kind,
-			Position:         i,
-			SlowAfterMs:      mock.slowAfter,
-			NormalMs:         normal,
-			AutoSlowAfterMs:  auto,
-			DetectedProvider: mock.host,
-			DNSProvider:      mock.dns,
-			Status:           last.Status,
-			ResponseTime:     last.ResponseTime,
-			StatusCode:       last.StatusCode,
-			LastError:        last.Error,
-			LastChecked:      &last.CheckedAt,
-			Measures:         last.Measures,
-			CreatedAt:        from,
+			ID:                 id,
+			Name:               mock.name,
+			URL:                mock.url,
+			Type:               mock.kind,
+			Position:           i,
+			SlowAfterMs:        mock.slowAfter,
+			NormalMs:           normal,
+			AutoSlowAfterMs:    auto,
+			LearnedSlowAfterMs: learned,
+			DetectedProvider:   mock.host,
+			DNSProvider:        mock.dns,
+			Status:             last.Status,
+			ResponseTime:       last.ResponseTime,
+			StatusCode:         last.StatusCode,
+			LastError:          last.Error,
+			LastChecked:        &last.CheckedAt,
+			Measures:           last.Measures,
+			CreatedAt:          from,
 		}
 		if normal > 0 && now.Sub(from) < models.LearningPeriod {
 			ends := from.Add(models.LearningPeriod)
