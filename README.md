@@ -58,6 +58,7 @@ This is the first stage of the project: the monitors can be registered, listed, 
 - Collection and indexes created automatically on startup
 - Availability check when a monitor is registered and periodically after that (`CHECK_INTERVAL`, one minute by default, up to 10 monitors checked at the same time), with response time, HTTP status code and the reason of the failure
 - Websites can be registered without `http://` or `https://`: HTTPS is tried first and HTTP is used when the site has no SSL, keeping it monitored with a warning
+- A site whose TLS certificate is invalid, expired or issued for another domain, but that still answers, stays `online` with an invalid certificate warning instead of going offline
 - Every check stored in the `checks` collection for 6 months, with a history endpoint by period (1h to 6 months) for the dashboard charts
 - Incidents recorded in the `incidents` collection as they happen: one opens when a monitor stops being `online` and closes when it recovers, with an endpoint by period, monitor and state
 - Three monitor types: `http` for websites, `api` for endpoints and `dns` for domains and subdomains, detected automatically from the response when the type is not chosen
@@ -301,7 +302,7 @@ Errors return a code, a message and, for validation errors, the message of each 
     - Type: `String`, up to 100 characters
     - **Example**: `Cloudly Game`
   - `url`: Target of the monitor (required).
-    - Type: `String`, up to 2048 characters. For `http` and `api`, a URL with `http://` or `https://`, or only the address, such as `cloudlygame.com.br` or `api.cloudlygame.com.br/health`. Without the scheme, the API tries `https://` and falls back to `http://` when HTTPS does not answer, saving the URL that worked. For `dns`, only the hostname is stored, so `https://App.Example.com/path` is saved as `app.example.com`
+    - Type: `String`, up to 2048 characters. For `http` and `api`, a URL with `http://` or `https://`, or only the address, such as `cloudlygame.com.br` or `api.cloudlygame.com.br/health`. Without the scheme, the API tries `https://` and falls back to `http://` when HTTPS does not answer or only answers with an invalid certificate, saving the URL that worked. For `dns`, only the hostname is stored, so `https://App.Example.com/path` is saved as `app.example.com`
     - **Example**: `cloudlygame.com.br`
   - `type`: Monitor type (optional, `auto` by default), shown on the dashboard as **Site**, **API**, **DNS**, **Ping** or **Porta**. With `auto`, a response with a JSON or XML `Content-Type` becomes `api` and any other response, or no response, becomes `http`. `dns` is never detected automatically, so a website that is down is not monitored as a domain that resolves.
     - Type: `String`, `auto`, `http`, `api`, `dns`, `ping` or `port`. For `ping`, `url` is a hostname or IPv4 address. For `port`, it is `host:port`, such as `db.example.com:5432`
@@ -464,7 +465,7 @@ curl -s -X DELETE "$API/api/monitors/$MONITOR" | jq
 
 Each monitor is checked when it is registered and then once per `CHECK_INTERVAL`, starting right after the API starts:
 
-- `http` and `api`: a `GET` request to the URL with a 10 second timeout, following up to 10 redirects. The response time is measured until the response headers arrive. When the URL was registered without the scheme, `https://` is checked first and `http://` only when HTTPS does not answer, so the check can take up to 20 seconds.
+- `http` and `api`: a `GET` request to the URL with a 10 second timeout, following up to 10 redirects. The response time is measured until the response headers arrive. When the URL was registered without the scheme, `https://` is checked first and `http://` only when HTTPS does not answer or its certificate is invalid, so the check can take up to 20 seconds. When the certificate fails verification (another domain, expired or untrusted), the request is sent again without verifying it: if the site answers, it is up and only its certificate is wrong, so the check follows the usual rules with `has_ssl` as `false`.
 - `dns`: the domain is resolved, and the response time is the lookup time.
 - `ping`: three ICMP echo requests, 200 ms apart, each waiting up to 1.5 seconds, without privileges (a datagram ICMP socket, allowed by `net.ipv4.ping_group_range`, the default in Docker). The response time is the median round trip. No answer is `offline` and a lost packet is `degraded`. When the server cannot send ICMP, the check is `unknown` and opens no incident.
 - `port`: a TCP connection to `host:port`. The response time is the connection time.
@@ -487,7 +488,7 @@ Each `http` and `api` check also stores `timings`, in milliseconds and summed ov
 | ------ | ---------------------- | ------- |
 | `online` | Green | Answered with a status code below `400`, the domain resolved, every ping came back or the port accepted the connection |
 | `degraded` | Orange | Answered with a status code below `400`, but took more than the [slow limit](#slow-limit) of the monitor |
-| `offline` | Red | Answered with `400` or above, timed out, refused the connection, failed TLS or the domain was not found |
+| `offline` | Red | Answered with `400` or above, timed out, refused the connection, failed TLS without answering or the domain was not found |
 | `unknown` | Gray | Not checked yet |
 | `maintenance` | Gray, hatched | In a maintenance window: not checked. `measured_status` keeps the status of the last check before it |
 
@@ -503,7 +504,7 @@ A slow check turns the monitor `degraded` only when at least 3 of its last 5 che
 | ----- | ----------- |
 | `response_time` | The main number in milliseconds: the `metric` of an `http` or `api` monitor (`server` by default), the lookup time for `dns`, the median round trip for `ping` and the connection time for `port` |
 | `measures` | `server`, `first_visit` and `latency` of the last check, in milliseconds. Omitted for `dns` |
-| `has_ssl` | `true` when the site answered over HTTPS, including `http://` URLs that redirect to `https://`. `false` when it answered only over HTTP, shown as **Sem SSL** on the dashboard. The monitor stays `online`. Omitted for `dns` and when there was no response |
+| `has_ssl` | `true` when the site answered over HTTPS, including `http://` URLs that redirect to `https://`. `false` when it answered only over HTTP, shown as **Sem SSL** on the dashboard, or over HTTPS with an invalid certificate, shown as **Certificado inválido**. The monitor stays `online`. Omitted for `dns` and when there was no response |
 | `status_code` | HTTP status code of the response, omitted for `dns` and when there was no response |
 | `last_error` | Reason of the `offline` or `degraded` status, for example `HTTP 404 Not Found`, `Domínio não encontrado`, `Conexão recusada` or `Tempo limite excedido (10s)`. Omitted when the check succeeded |
 | `last_checked` | UTC time of the last check |
@@ -514,7 +515,7 @@ A slow check turns the monitor `degraded` only when at least 3 of its last 5 che
 | `learning_ends_at` | UTC time when the monitor will have 3 days of history. Omitted once it has them |
 | `learned_slow_after_ms` | The automatic limit once learning ends, so the dashboard can show where the limit is going |
 
-The dashboard shows the protocol next to each URL: **HTTPS**, or **HTTP · Sem SSL** when `has_ssl` is `false`. It calculates the overall availability from the monitors that were already checked, counting `online` and `degraded` as available.
+The dashboard shows the protocol next to each URL: **HTTPS**, **HTTP · Sem SSL** when `has_ssl` is `false`, or **HTTPS · Certificado inválido** when `has_ssl` is `false` on an `https://` URL. A long error under the status is cut with an ellipsis to one line of the same width on every row, with the full text on hover. It calculates the overall availability from the monitors that were already checked, counting `online` and `degraded` as available.
 
 ## Mocks
 
