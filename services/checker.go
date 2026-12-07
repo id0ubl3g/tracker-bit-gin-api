@@ -45,35 +45,50 @@ type CheckResult struct {
 	DNSProvider  string
 	CheckedAt    time.Time
 	hostNotFound bool
+	// certInvalid is set when the site only answered once the certificate
+	// was no longer verified: it is up, but browsers refuse it.
+	certInvalid bool
 	// localFailure is set when the check failed for lack of a resource of the
 	// server itself (file descriptors, buffers), which says nothing about the site.
 	localFailure bool
 }
 
 type Checker struct {
-	client   *http.Client
+	client *http.Client
+	// insecure skips certificate verification. It is used only after a
+	// certificate error, to tell a site that is up with a bad certificate from
+	// one that does not answer at all.
+	insecure *http.Client
 	resolver *net.Resolver
 	names    *reverseNames
 	dns      *nameServers
 }
 
 func NewChecker() *Checker {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DisableKeepAlives = true
 	return &Checker{
-		client: &http.Client{
-			Timeout:   checkTimeout,
-			Transport: transport,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) >= maxRedirectsFollow {
-					return fmt.Errorf("mais de %d redirecionamentos", maxRedirectsFollow)
-				}
-				return nil
-			},
-		},
+		client:   newHTTPClient(false),
+		insecure: newHTTPClient(true),
 		resolver: net.DefaultResolver,
 		names:    &reverseNames{resolver: net.DefaultResolver},
 		dns:      &nameServers{resolver: net.DefaultResolver},
+	}
+}
+
+func newHTTPClient(skipVerify bool) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DisableKeepAlives = true
+	if skipVerify {
+		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	}
+	return &http.Client{
+		Timeout:   checkTimeout,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= maxRedirectsFollow {
+				return fmt.Errorf("mais de %d redirecionamentos", maxRedirectsFollow)
+			}
+			return nil
+		},
 	}
 }
 
@@ -98,13 +113,18 @@ func (c *Checker) checkType(ctx context.Context, monitor models.Monitor) CheckRe
 func (c *Checker) DetectScheme(ctx context.Context, monitor models.Monitor) (string, CheckResult) {
 	secureURL := "https://" + monitor.URL
 	secure := c.checkHTTP(ctx, secureURL, monitor.SlowAfter(), monitor.ResponseMetric())
-	if secure.responded() || secure.hostNotFound {
+	if (secure.responded() && !secure.certInvalid) || secure.hostNotFound {
 		return secureURL, secure
 	}
 
+	// A bad certificate on https still lets a site serve plain http, which
+	// then is the address that works in a browser.
 	plainURL := "http://" + monitor.URL
 	plain := c.checkHTTP(ctx, plainURL, monitor.SlowAfter(), monitor.ResponseMetric())
-	if plain.responded() {
+	if plain.responded() && !plain.certInvalid {
+		return plainURL, plain
+	}
+	if !secure.responded() && plain.responded() {
 		return plainURL, plain
 	}
 	return secureURL, secure
@@ -137,8 +157,26 @@ func (c *Checker) checkHTTP(ctx context.Context, url string, slowAfter time.Dura
 	start := time.Now()
 	resp, err := c.client.Do(req)
 	elapsed := time.Since(start)
+	certReason := ""
+	if err != nil && isCertificateError(err) {
+		// Ask again without verifying the certificate: if the site answers,
+		// it is up and only its certificate is wrong.
+		certReason = describeError(err)
+		phases = &phaseTimer{}
+		req = req.WithContext(httptrace.WithClientTrace(ctx, phases.trace()))
+		start = time.Now()
+		resp, err = c.insecure.Do(req)
+		elapsed = time.Since(start)
+		if err != nil {
+			err = fmt.Errorf("%s: %w", certReason, err)
+		}
+	}
 	if err != nil {
-		result := offline(elapsed, describeError(err))
+		reason := describeError(err)
+		if certReason != "" {
+			reason = certReason
+		}
+		result := offline(elapsed, reason)
 		result.hostNotFound = isHostNotFound(err)
 		result.localFailure = isLocalFailure(err)
 		result.Timings = phases.result()
@@ -152,7 +190,7 @@ func (c *Checker) checkHTTP(ctx context.Context, url string, slowAfter time.Dura
 		Status:       models.MonitorStatusOnline,
 		ResponseTime: measures.Pick(metric),
 		StatusCode:   resp.StatusCode,
-		HasSSL:       boolPtr(resp.Request.URL.Scheme == "https"),
+		HasSSL:       boolPtr(resp.Request.URL.Scheme == "https" && certReason == ""),
 		ContentType:  resp.Header.Get("Content-Type"),
 		Timings:      phases.result(),
 		Measures:     measures,
@@ -165,6 +203,9 @@ func (c *Checker) checkHTTP(ctx context.Context, url string, slowAfter time.Dura
 	if final := resp.Request.URL.String(); final != url {
 		result.FinalURL = final
 	}
+	// A bad certificate alone keeps the site online: has_ssl false marks it,
+	// and the page shows it next to the address.
+	result.certInvalid = certReason != ""
 	switch {
 	case resp.StatusCode >= 400:
 		result.Status = models.MonitorStatusOffline
@@ -315,6 +356,17 @@ func isHostNotFound(err error) bool {
 // server without IPv6, are not local: they would discard every round.
 func isLocalFailure(err error) bool {
 	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.ENOBUFS)
+}
+
+// isCertificateError tells a failure of the certificate check, after which the
+// server did answer the TLS handshake.
+func isCertificateError(err error) bool {
+	var certErr *tls.CertificateVerificationError
+	var unknownAuthority x509.UnknownAuthorityError
+	var hostnameErr x509.HostnameError
+	var invalidCert x509.CertificateInvalidError
+	return errors.As(err, &certErr) || errors.As(err, &unknownAuthority) ||
+		errors.As(err, &hostnameErr) || errors.As(err, &invalidCert)
 }
 
 func describeError(err error) string {
